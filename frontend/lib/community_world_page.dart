@@ -8,6 +8,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'community_world_document.dart';
 import 'community_world_service.dart';
+import 'community_world_search_page.dart';
 import 'public_core.dart';
 
 class CommunityWorldPage extends StatefulWidget {
@@ -236,6 +237,22 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
     appBar: AsOneAppBar(
       title: '世界设定',
       actions: [
+        IconButton(
+          tooltip: '搜索条目',
+          icon: const Icon(Icons.search),
+          onPressed: _busy || _loading
+              ? null
+              : () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => CommunityWorldSearchPage(
+                      assistantId: widget.assistant.id,
+                      api: _core.worlds,
+                      onOpen: _edit,
+                    ),
+                  ),
+                ),
+        ),
         IconButton(
           tooltip: '原始资料',
           onPressed: _busy || _loading

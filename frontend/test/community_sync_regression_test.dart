@@ -6,6 +6,7 @@ import 'package:asone_contracts/asone_contracts.dart';
 import 'package:azruiyoi_community/local_core/core_database.dart';
 import 'package:azruiyoi_community/services/model_endpoint.dart';
 import 'package:azruiyoi_community/services/provider_adapters/adapter_helpers.dart';
+import 'package:azruiyoi_community/services/provider_adapters/dashscope_text_adapter.dart';
 import 'package:azruiyoi_community/services/provider_adapters/incremental_sse_decoder.dart';
 import 'package:azruiyoi_community/services/provider_adapters/model_output_contract.dart';
 import 'package:azruiyoi_community/services/provider_adapters/openai_chat_adapter.dart';
@@ -213,6 +214,41 @@ void main() {
       containsPair('max_tokens', 128),
     );
     expect(result.textResult?.usage, containsPair('completion_tokens', 5));
+  });
+
+  test('DashScope 官方端点与正文格式一致，中转保留原有路由', () {
+    final adapter = DashScopeTextAdapter();
+    const official = 'https://dashscope.aliyuncs.com/api/v1';
+    final textUrl = adapter.requestEndpoints(official, 'qwen3.7-max').single;
+    final multiUrl = adapter.requestEndpoints(official, 'qwen4-max').single;
+    expect(textUrl, endsWith('/text-generation/generation'));
+    expect(multiUrl, endsWith('/multimodal-generation/generation'));
+    expect(
+      adapter
+          .requestEndpoints('https://relay.example.test/api/v1', 'qwen4-max')
+          .single,
+      endsWith('/text-generation/generation'),
+    );
+    Object? content(String endpoint, Object input) {
+      final body = adapter.transportPayload({
+        'model': 'qwen4-max',
+        'messages': [
+          {'role': 'user', 'content': input},
+        ],
+      }, baseUrl: endpoint);
+      return (body['input'] as Map)['messages'][0]['content'];
+    }
+
+    expect(
+      content(textUrl, [
+        {'type': 'text', 'text': '甲'},
+        {'type': 'text', 'text': '乙'},
+      ]),
+      '甲乙',
+    );
+    expect(content(multiUrl, '甲'), [
+      {'text': '甲'},
+    ]);
   });
 
   test('中转不支持 DashScope 时自动回退原来的兼容协议', () async {

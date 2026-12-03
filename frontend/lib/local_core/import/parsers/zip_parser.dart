@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import '../import_models.dart';
 import 'generic_parser.dart';
+import 'deepseek_history_reader.dart';
 import 'import_parser.dart';
 import 'parser_models.dart';
 import 'rikkahub_backup_reader.dart';
@@ -91,6 +92,13 @@ class ZipImportParser implements ImportParser {
         sourceName: source.name,
       );
       if (rikkahub != null) return rikkahub;
+      final deepSeek = DeepSeekHistoryReader().parseIfRecognized(
+        entries: extracted,
+        sourceName: source.name,
+        limits: limits,
+        damaged: damaged,
+      );
+      if (deepSeek != null) return deepSeek;
       final parsedEntries = <({int index, String name, ParsedImport parsed})>[];
       for (var entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         final entry = entries[entryIndex];

@@ -158,6 +158,36 @@ class WorldEntryStore {
     return rows.isEmpty ? null : fromRow(rows.single);
   }
 
+  Future<List<WorldEntry>> search(String assistantId, String keyword) async {
+    final term = keyword.trim().toLowerCase();
+    if (term.isEmpty) return const [];
+    final encoded = jsonEncode(term);
+    const textMatch =
+        'instr(lower(title), ?) > 0 OR instr(lower(content), ?) > 0';
+    final rows = await (await _open()).rawQuery(
+      'SELECT entry_id, assistant_id, category, title, enabled, usage_mode, '
+      'keywords_json, source_material_id, created_at, updated_at, '
+      '($textMatch) AS search_text_match FROM world_entries '
+      'WHERE assistant_id = ? AND '
+      '(($textMatch) OR instr(lower(keywords_json), ?) > 0) '
+      'ORDER BY created_at, entry_id',
+      [
+        term,
+        term,
+        assistantId,
+        term,
+        term,
+        encoded.substring(1, encoded.length - 1),
+      ],
+    );
+    return [
+      for (final row in rows)
+        if (row['search_text_match'] == 1 ||
+            fromRow(row).keywords.any((k) => k.toLowerCase().contains(term)))
+          fromRow(row),
+    ];
+  }
+
   Future<void> ensureWorld(DatabaseExecutor db, String assistantId) async {
     final now = DateTime.now().toUtc().toIso8601String();
     await db.insert('assistant_worlds', {

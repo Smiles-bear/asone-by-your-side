@@ -53,6 +53,33 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
 
+  test('搜索跨分类匹配字面标题、正文和关键词，且仅返回本助手条目', () async {
+    final f = await fixture();
+    final other = await f.core.repository.createAssistant(name: '另一个助手');
+    const first = WorldEntryDraft(
+      title: '港口',
+      content: '码头',
+      keywords: ['ABC%'],
+    );
+    const second = WorldEntryDraft(
+      title: '山城',
+      content: '与港口通航',
+      category: '交通',
+    );
+    for (final id in [f.assistant.id, other.id]) {
+      await f.core.worlds.save(id, first);
+      await f.core.worlds.save(id, second);
+    }
+    final hits = await f.core.worlds.search(f.assistant.id, '港口');
+    expect(hits.map((v) => v.title), unorderedEquals(['港口', '山城']));
+    expect(hits.every((v) => v.assistantId == f.assistant.id), isTrue);
+    expect(
+      (await f.core.worlds.search(f.assistant.id, 'bc%')).single.title,
+      '港口',
+    );
+    expect(await f.core.worlds.search(f.assistant.id, ' '), isEmpty);
+  });
+
   test('所选文档在本机读取，保留正文并对超长内容给出错误', () async {
     final root = await Directory.systemTemp.createTemp('community-document-');
     addTearDown(() => root.delete(recursive: true));
@@ -300,6 +327,14 @@ void main() {
     await drain();
     await tester.pumpAndSettle();
     expect(find.text('界面条目'), findsOneWidget);
+    await tester.tap(find.byTooltip('搜索条目'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('world-search-field')), '正文');
+    await drain();
+    expect(find.text('界面条目'), findsOneWidget);
+    await tester.tap(find.text('界面条目'));
+    await drain();
+    expect(find.text('界面正文'), findsOneWidget);
     expect(
       (await tester.runAsync(
         () => f.core.worlds.categories(f.assistant.id),

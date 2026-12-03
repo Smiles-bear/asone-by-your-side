@@ -1,4 +1,5 @@
 import '../model_endpoint.dart';
+import '../provider_registry.dart';
 import 'adapter_types.dart';
 import 'adapter_helpers.dart' show SseFrame;
 import 'model_protocol_adapter.dart' show ProviderStreamTextChunk;
@@ -29,12 +30,44 @@ class DashScopeTextAdapter extends OpenAIChatAdapter {
         base.endsWith('/services/aigc/multimodal-generation/generation')) {
       return [base];
     }
+    final multimodal =
+        _officialMultimodal(modelId, base) ?? _multimodal(modelId);
     return [
       modelEndpointUri(
         base,
-        'services/aigc/${_multimodal(modelId) ? 'multimodal' : 'text'}-generation/generation',
+        'services/aigc/${multimodal ? 'multimodal' : 'text'}-generation/generation',
       ).toString(),
     ];
+  }
+
+  bool? _officialMultimodal(String model, String? baseUrl) {
+    final uri = baseUrl == null ? null : Uri.tryParse(baseUrl);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        ProviderRegistry.instance.matchByHost(uri.host)?.id != 'qwen') {
+      return null;
+    }
+    // An explicit native endpoint also selects its message format.
+    final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    if (path.endsWith('/multimodal-generation/generation')) return true;
+    if (path.endsWith('/text-generation/generation')) return false;
+    return switch (model.trim().toLowerCase()) {
+      // Vision was added in the June 8 snapshot, after the stable May ID.
+      'qwen3.7-max' ||
+      'qwen3.7-max-preview' ||
+      'qwen3.7-max-2026-05-17' ||
+      'qwen3.7-max-2026-05-20' => false,
+      'qwen4-max' ||
+      'qwen4-max-preview' ||
+      'deepseek-v4.1-flash' ||
+      'deepseek-v4.1-flash-1017' ||
+      'kimi-k2.5' ||
+      'kimi-k2.6' ||
+      'kimi-k2.7-code' ||
+      'kimi-k3' ||
+      'kimi-k3.1-pro' => true,
+      _ => null,
+    };
   }
 
   bool _multimodal(String model) {
@@ -54,6 +87,11 @@ class DashScopeTextAdapter extends OpenAIChatAdapter {
   }) {
     final model = payload['model'] as String;
     final messages = payload['messages'] as List;
+    final official = _officialMultimodal(model, baseUrl);
+    final multimodal =
+        official ??
+        (_multimodal(model) ||
+            (baseUrl?.contains('/multimodal-generation/') ?? false));
     return {
       'model': model,
       'input': {
@@ -61,8 +99,8 @@ class DashScopeTextAdapter extends OpenAIChatAdapter {
           for (final raw in messages)
             _message(
               Map<String, Object?>.from(raw as Map),
-              _multimodal(model) ||
-                  (baseUrl?.contains('/multimodal-generation/') ?? false),
+              multimodal,
+              officialText: official == false,
             ),
         ],
       },
@@ -85,13 +123,19 @@ class DashScopeTextAdapter extends OpenAIChatAdapter {
     };
   }
 
-  Map<String, Object?> _message(Map<String, Object?> raw, bool multimodal) {
+  Map<String, Object?> _message(
+    Map<String, Object?> raw,
+    bool multimodal, {
+    required bool officialText,
+  }) {
     final content = raw['content'];
     if (content is List) {
-      return {
-        ...raw,
-        'content': [for (final part in content) _contentPart(part as Map)],
-      };
+      final parts = [for (final part in content) _contentPart(part as Map)];
+      if (officialText &&
+          parts.every((part) => part.length == 1 && part['text'] is String)) {
+        return {...raw, 'content': parts.map((part) => part['text']).join()};
+      }
+      return {...raw, 'content': parts};
     }
     if (multimodal && content is String) {
       return {
