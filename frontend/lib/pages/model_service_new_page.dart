@@ -35,7 +35,7 @@ class ModelServiceNewPage extends StatefulWidget {
 extension on _ModelServiceNewPageState {
   bool get _canScan =>
       _apiKeyController.text.trim().isNotEmpty &&
-      (_isOfficial || _baseUrlController.text.trim().isNotEmpty);
+      _baseUrlController.text.trim().isNotEmpty;
 
   String? get _selectedModelId {
     final value = _modelNameController.text.trim();
@@ -54,6 +54,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
   final _modelNameController = TextEditingController();
 
   bool _discovering = false;
+  int _discoveryRevision = 0;
   bool _obscureKey = true;
   String _protocolPreference = 'auto';
   List<Map<String, dynamic>> _discoveredModels = [];
@@ -78,8 +79,16 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
     super.dispose();
   }
 
+  void _invalidateDiscovery() {
+    _discoveryRevision++;
+    _discovering = false;
+    _discoveredModels = [];
+    _selectedModelCapabilities = null;
+  }
+
   /// 扫描可用模型
   Future<void> _scanModels() async {
+    final revision = ++_discoveryRevision;
     final apiKey = _apiKeyController.text.trim();
     if (apiKey.isEmpty) {
       _toast('请先填写 API Key');
@@ -120,9 +129,9 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
           protocolType: _protocolPreference,
         );
       }
-      _baseUrlController.text = baseUrl;
 
-      if (!mounted) return;
+      if (!mounted || revision != _discoveryRevision) return;
+      _baseUrlController.text = baseUrl;
       setState(() {
         _discoveredModels = models;
         _discovering = false;
@@ -132,11 +141,11 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
         _toast('未发现可用模型');
       }
     } on ModelEndpointException catch (error) {
-      if (!mounted) return;
+      if (!mounted || revision != _discoveryRevision) return;
       setState(() => _discovering = false);
       _toast(error.message);
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || revision != _discoveryRevision) return;
       setState(() => _discovering = false);
       _toast('扫描模型失败，请稍后重试');
     }
@@ -230,7 +239,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
   @override
   Widget build(BuildContext context) {
     final modelName = _modelNameController.text.trim();
-    final canDetect = modelName.isNotEmpty;
+    final canDetect = _canScan && modelName.isNotEmpty;
 
     return Scaffold(
       appBar: AsOneAppBar(
@@ -257,14 +266,12 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                 children: [
                   TextFormField(
                     controller: _baseUrlController,
-                    onChanged: (_) => setState(() {}),
+                    onChanged: (_) => setState(_invalidateDiscovery),
                     decoration: InputDecoration(
                       labelText: 'API 地址',
                       hintText: _isOfficial
                           ? widget.provider.baseUrl
                           : 'https://api.example.com/v1',
-                      enabled:
-                          !_isOfficial || _baseUrlController.text.isNotEmpty,
                     ),
                     keyboardType: TextInputType.url,
                     validator: (value) => value == null || value.trim().isEmpty
@@ -274,7 +281,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: _apiKeyController,
-                    onChanged: (_) => setState(() {}),
+                    onChanged: (_) => setState(_invalidateDiscovery),
                     decoration: InputDecoration(
                       labelText: 'API Key',
                       hintText: 'sk-...',
@@ -302,7 +309,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                       setState(() {});
                     },
                     decoration: const InputDecoration(
-                      labelText: '模型名称（可选）',
+                      labelText: '模型名称',
                       hintText: '可选择或手动填写',
                     ),
                   ),
@@ -310,7 +317,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                     value: _protocolPreference,
                     onChanged: (value) => setState(() {
                       _protocolPreference = value;
-                      _selectedModelCapabilities = null;
+                      _invalidateDiscovery();
                     }),
                   ),
                   if (_discoveredModels.isNotEmpty) ...[

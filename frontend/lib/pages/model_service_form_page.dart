@@ -60,6 +60,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
   final _modelNameController = TextEditingController();
   bool _saving = false;
   bool _discovering = false;
+  int _discoveryRevision = 0;
   bool _obscureKey = true;
   bool _testing = false;
   String? _selectedModel;
@@ -140,8 +141,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     setState(() {
       _selectedProviderId = provider.id;
       _selectedModel = null;
-      _discoveredModels = [];
-      _capabilityVerdicts = const {};
+      _invalidateDiscovery();
       if (provider.official) {
         _nameController.text = provider.displayName;
         _baseUrlController.text = provider.baseUrl;
@@ -156,8 +156,16 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     });
   }
 
+  void _invalidateDiscovery() {
+    _discoveryRevision++;
+    _discovering = false;
+    _discoveredModels = [];
+    _capabilityVerdicts = const {};
+  }
+
   /// 发现模型流程：官方走 ProviderAdapter，自定义走协议扫描。选定模型后再持久化。
   Future<void> _discoverModels() async {
+    final revision = ++_discoveryRevision;
     final apiKey = _apiKeyController.text.trim();
     if (apiKey.isEmpty) {
       _toast('请先填写 API Key');
@@ -198,8 +206,9 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
           protocolType: _selectedProtocol,
         );
       }
+
+      if (!mounted || revision != _discoveryRevision) return;
       _baseUrlController.text = baseUrl;
-      if (!mounted) return;
 
       setState(() {
         _discoveredModels = models;
@@ -212,14 +221,14 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
         _toast('发现 ${models.length} 个模型，请选择一个');
       }
     } on ModelEndpointException catch (error) {
-      if (!mounted) return;
+      if (!mounted || revision != _discoveryRevision) return;
       setState(() {
         _discovering = false;
         _discoveredModels = [];
       });
       _toast(error.message);
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || revision != _discoveryRevision) return;
       setState(() {
         _discovering = false;
         _discoveredModels = [];
@@ -536,11 +545,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
               ],
               TextFormField(
                 controller: _baseUrlController,
-                onChanged: (_) {
-                  if (_capabilityVerdicts.isNotEmpty) {
-                    setState(() => _capabilityVerdicts = const {});
-                  }
-                },
+                onChanged: (_) => setState(_invalidateDiscovery),
                 decoration: InputDecoration(
                   labelText: 'API 地址',
                   hintText:
@@ -559,17 +564,13 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
                 value: _selectedProtocol,
                 onChanged: (value) => setState(() {
                   _selectedProtocol = value;
-                  _capabilityVerdicts = const {};
+                  _invalidateDiscovery();
                 }),
               ),
               const SizedBox(height: 16),
               TextFormField(
                 controller: _apiKeyController,
-                onChanged: (_) {
-                  if (_capabilityVerdicts.isNotEmpty) {
-                    setState(() => _capabilityVerdicts = const {});
-                  }
-                },
+                onChanged: (_) => setState(_invalidateDiscovery),
                 decoration: InputDecoration(
                   labelText: 'API Key',
                   hintText: 'sk-...',
