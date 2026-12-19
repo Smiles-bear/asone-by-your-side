@@ -22,36 +22,8 @@ class AnthropicMessagesAdapter extends ModelProtocolAdapter {
   };
 
   @override
-  List<String> candidateEndpoints(String baseUrl) {
-    // Anthropic 端点规则：base 已含 /v1 → +messages；
-    // base 已是 /messages → 直接用；否则 +v1/messages。
-    // 同时提供 /v1 变体用于 404 补试。
-    final base = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    final variants = <String>[];
-
-    String join(String b, String path) {
-      var clean = path;
-      while (clean.startsWith('/')) {
-        clean = clean.substring(1);
-      }
-      final trimmed = b.endsWith('/') ? b.substring(0, b.length - 1) : b;
-      return '$trimmed/$clean';
-    }
-
-    if (base.endsWith('/v1')) {
-      variants.add(join(base, 'messages'));
-      // 补一个不带 /v1 的变体。
-      final noV1 = base.substring(0, base.length - 3);
-      if (noV1.isNotEmpty) variants.add(join(noV1, 'v1/messages'));
-    } else if (base.endsWith('/messages')) {
-      variants.add(base);
-    } else {
-      variants.add(join(base, 'v1/messages'));
-      // 补一个 base+/messages 变体（部分中转把 /v1 省略）。
-      variants.add(join(base, 'messages'));
-    }
-    return variants.toSet().toList();
-  }
+  List<String> candidateEndpoints(String baseUrl) =>
+      endpointVariants(baseUrl, 'messages');
 
   @override
   Map<String, String> headers(String baseUrl, String apiKey) => {
@@ -66,7 +38,9 @@ class AnthropicMessagesAdapter extends ModelProtocolAdapter {
   Map<String, Object?> _convertMessages(List<Map<String, Object?>> messages) {
     final systemParts = <String>[];
     final converted = <Map<String, Object?>>[];
-    for (final message in layoutPromptContext(messages)) {
+    final source = layoutPromptContext(messages);
+    for (var i = 0; i < source.length; i++) {
+      final message = source[i];
       final role = (message['role'] as String?) ?? 'user';
       final content = message['content'] ?? '';
 
@@ -75,18 +49,25 @@ class AnthropicMessagesAdapter extends ModelProtocolAdapter {
         continue;
       }
 
-      // 处理 tool 角色 → 转换为 user 消息的 tool_result block
       if (role == 'tool') {
-        final toolCallId = message['tool_call_id'] as String?;
-        final toolContent = contentText(content);
+        final previous = converted.lastOrNull?['content'] as List? ?? const [];
+        final results = toolResultsInCallOrder(
+          source,
+          i,
+          previous
+              .where((block) => block['type'] == 'tool_use')
+              .map((block) => block['id']),
+        );
+        i += results.length - 1;
         converted.add({
           'role': 'user',
           'content': [
-            {
-              'type': 'tool_result',
-              'tool_use_id': toolCallId ?? '',
-              'content': toolContent,
-            },
+            for (final result in results)
+              {
+                'type': 'tool_result',
+                'tool_use_id': result['tool_call_id'] as String? ?? '',
+                'content': contentText(result['content']),
+              },
           ],
         });
         continue;

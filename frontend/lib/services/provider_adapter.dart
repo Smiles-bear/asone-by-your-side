@@ -40,6 +40,27 @@ List<String> filterNonChatModels(Iterable<String> ids) => ids.where((id) {
   return !nonChatModelKeywords.any(lower.contains);
 }).toList();
 
+/// 下拉列表用 ID 作唯一值。忽略异常项，保留同一 ID 首次出现时的元数据。
+Iterable<Map<String, dynamic>> modelListEntries(
+  List<dynamic> raw, {
+  bool gemini = false,
+  bool allowName = false,
+}) sync* {
+  final seen = <String>{};
+  for (final item in raw.whereType<Map<String, dynamic>>()) {
+    final methods = item['supportedGenerationMethods'];
+    if (gemini && methods is List && !methods.contains('generateContent')) {
+      continue;
+    }
+    final value = item['id'] ?? (allowName ? item['name'] : null);
+    if (value is! String) continue;
+    var id = value.trim();
+    if (gemini && id.startsWith('models/')) id = id.substring(7).trim();
+    if (id.isEmpty || !seen.add(id)) continue;
+    yield {...item, 'id': id};
+  }
+}
+
 /// 官方服务商适配器：接管模型发现、非聊天模型过滤与 Key 验证。
 ///
 /// 精简原则：官方十家全走 OpenAI Chat 单协议。有 `/models` 的 provider
@@ -66,14 +87,12 @@ class ProviderAdapter {
           headers: protocolAdapter.headers(definition.baseUrl, apiKey),
         ),
       );
-      final payload = response.data;
-      if (payload is! Map) return const [];
-      final raw = payload['data'] as List? ?? const [];
+      final raw = jsonObject(response.data)?['data'];
+      if (raw is! List) return const [];
       final results = <ModelDiscoveryResult>[];
 
-      for (final item in raw.whereType<Map>()) {
-        final id = item['id'];
-        if (id is! String || id.isEmpty) continue;
+      for (final item in modelListEntries(raw)) {
+        final id = item['id'] as String;
 
         // 过滤非聊天模型
         final lower = id.toLowerCase();

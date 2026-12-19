@@ -66,10 +66,10 @@ class GeminiAdapter extends ModelProtocolAdapter {
   Map<String, Object?> _convertMessages(List<Map<String, Object?>> messages) {
     final systemParts = <String>[];
     final contents = <Map<String, Object?>>[];
-    final nativeCallNames = <String, String>{};
-    final localCallNames = <String, String>{};
-    final associationNativeIds = <String, String?>{};
-    for (final message in layoutPromptContext(messages)) {
+    final toolAssociations = _GeminiToolAssociations();
+    final source = layoutPromptContext(messages);
+    for (var i = 0; i < source.length; i++) {
+      final message = source[i];
       final role = (message['role'] as String?) ?? 'user';
       final content = message['content'] ?? '';
 
@@ -78,36 +78,28 @@ class GeminiAdapter extends ModelProtocolAdapter {
         continue;
       }
 
-      // 处理 tool 角色 → 转换为 user 角色的 functionResponse part
       if (role == 'tool') {
-        final toolCallId = message['tool_call_id'] as String?;
-        final toolName = message['tool_name'] as String?;
-        final toolContent = contentText(content);
-        final nativeId = associationNativeIds.containsKey(toolCallId)
-            ? associationNativeIds[toolCallId]
-            : nativeCallNames.containsKey(toolCallId)
-            ? toolCallId
-            : null;
+        final results = toolResultsInCallOrder(
+          source,
+          i,
+          toolAssociations.callIds,
+        );
+        i += results.length - 1;
         contents.add({
           'role': 'user',
           'parts': [
-            {
-              'functionResponse': {
-                if (nativeId != null) 'id': nativeId,
-                'name':
-                    toolName ??
-                    localCallNames[toolCallId] ??
-                    nativeCallNames[toolCallId] ??
-                    toolCallId ??
-                    'unknown',
-                'response': {'result': toolContent},
-              },
-            },
+            for (final result in results)
+              toolAssociations.responsePart(
+                result['tool_call_id'] as String?,
+                result['tool_name'] as String?,
+                contentText(result['content']),
+              ),
           ],
         });
         continue;
       }
 
+      toolAssociations.clear();
       final parts = <Map<String, Object?>>[];
       final native = message['_provider_continuation'];
       if (role == 'assistant' &&
@@ -120,33 +112,14 @@ class GeminiAdapter extends ModelProtocolAdapter {
             'Gemini native continuation has no parts',
           );
         }
-        for (final part in parts) {
-          final call = part['functionCall'];
-          if (call is Map && call['id'] is String && call['name'] is String) {
-            nativeCallNames[call['id'] as String] = call['name'] as String;
-          }
-        }
-        final associations = native['tool_associations'];
-        if (associations is List) {
-          for (final association in associations.whereType<Map>()) {
-            if (association['id'] is String && association['name'] is String) {
-              localCallNames[association['id'] as String] =
-                  association['name'] as String;
-              final nativeId = association['native_id'];
-              if (nativeId == null || nativeId is String) {
-                associationNativeIds[association['id'] as String] =
-                    nativeId as String?;
-              }
-            }
-          }
-        }
+        toolAssociations.recordContinuation(parts, native);
         contents.add({'role': 'model', 'parts': parts});
         continue;
       }
       _appendContentBlocks(parts, content);
 
       if (role == 'assistant') {
-        _appendToolCalls(parts, message['tool_calls']);
+        _appendToolCalls(parts, message['tool_calls'], toolAssociations);
       }
 
       contents.add({
@@ -160,7 +133,11 @@ class GeminiAdapter extends ModelProtocolAdapter {
     };
   }
 
-  void _appendToolCalls(List<Map<String, Object?>> parts, Object? raw) {
+  void _appendToolCalls(
+    List<Map<String, Object?>> parts,
+    Object? raw,
+    _GeminiToolAssociations associations,
+  ) {
     final toolCalls = raw as List?;
     if (toolCalls == null) return;
     for (final call in toolCalls) {
@@ -170,6 +147,9 @@ class GeminiAdapter extends ModelProtocolAdapter {
       final name = func['name'] as String?;
       final argsStr = func['arguments'] as String?;
       if (name == null) continue;
+      if (call['id'] case final String id) {
+        associations.localCallNames[id] = name;
+      }
       parts.add({
         'functionCall': {
           'name': name,
@@ -603,9 +583,24 @@ class GeminiAdapter extends ModelProtocolAdapter {
     if (required is List) {
       result['required'] = required;
     }
-    final enumValues = schema['enum'];
-    if (enumValues is List) {
-      result['enum'] = enumValues;
+    // responseSchema.enum accepts only strings. Keep numeric values numeric
+    // and let the original contract check membership for sparse index sets.
+    final values =
+        schema['enum'] ??
+        (schema.containsKey('const') ? [schema['const']] : null);
+    if (values is List && values.isNotEmpty) {
+      if (result['type'] == 'STRING' && values.every((v) => v is String)) {
+        result['enum'] = values;
+      } else if ((result['type'] == 'INTEGER' || result['type'] == 'NUMBER') &&
+          values.every((v) => v is num)) {
+        final numbers = values.cast<num>();
+        final low = numbers.reduce((a, b) => a < b ? a : b);
+        final high = numbers.reduce((a, b) => a > b ? a : b);
+        final minimum = result['minimum'];
+        final maximum = result['maximum'];
+        if (minimum is! num || minimum < low) result['minimum'] = low;
+        if (maximum is! num || maximum > high) result['maximum'] = high;
+      }
     }
     return result;
   }
@@ -627,5 +622,68 @@ class GeminiAdapter extends ModelProtocolAdapter {
           arguments: tool.arguments!,
         ),
     ];
+  }
+}
+
+/// Native and local IDs may be reused in the very next assistant turn.
+class _GeminiToolAssociations {
+  final nativeCallNames = <String, String>{};
+  final localCallNames = <String, String>{};
+  final associationNativeIds = <String, String?>{};
+
+  Iterable<String> get callIds =>
+      localCallNames.isEmpty ? nativeCallNames.keys : localCallNames.keys;
+
+  void clear() {
+    nativeCallNames.clear();
+    localCallNames.clear();
+    associationNativeIds.clear();
+  }
+
+  void recordContinuation(List<Map<String, Object?>> parts, Map native) {
+    for (final part in parts) {
+      final call = part['functionCall'];
+      if (call is Map && call['id'] is String && call['name'] is String) {
+        nativeCallNames[call['id'] as String] = call['name'] as String;
+      }
+    }
+    final associations = native['tool_associations'];
+    if (associations is List) {
+      for (final association in associations.whereType<Map>()) {
+        if (association['id'] is String && association['name'] is String) {
+          localCallNames[association['id'] as String] =
+              association['name'] as String;
+          final nativeId = association['native_id'];
+          if (nativeId == null || nativeId is String) {
+            associationNativeIds[association['id'] as String] =
+                nativeId as String?;
+          }
+        }
+      }
+    }
+  }
+
+  Map<String, Object?> responsePart(
+    String? toolCallId,
+    String? toolName,
+    String toolContent,
+  ) {
+    final nativeId = associationNativeIds.containsKey(toolCallId)
+        ? associationNativeIds[toolCallId]
+        : nativeCallNames.containsKey(toolCallId)
+        ? toolCallId
+        : null;
+    return {
+      'functionResponse': {
+        if (nativeId != null) 'id': nativeId,
+        'name':
+            toolName ??
+            localCallNames[toolCallId] ??
+            nativeCallNames[toolCallId] ??
+            toolCallId ??
+            'unknown',
+        'response': {'result': toolContent},
+      },
+    };
   }
 }

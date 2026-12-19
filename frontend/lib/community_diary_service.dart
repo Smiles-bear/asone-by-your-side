@@ -237,6 +237,8 @@ class CommunityDiaryService {
     await _modelServices.persistDetectedModelProtocol(
       service.id,
       resolution.protocol,
+      expectedConfigurationFingerprint: _modelServices
+          .modelConfigurationFingerprint(service),
     );
     return resolution.protocol;
   }

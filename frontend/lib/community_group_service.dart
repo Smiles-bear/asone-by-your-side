@@ -6,6 +6,7 @@ import 'services/provider_adapters/adapter_registry.dart';
 import 'services/provider_adapters/protocol_client.dart';
 
 import 'community_group_round_engine.dart';
+
 /// 社区版群聊的基础回复结果。
 class CommunityGroupReply {
   const CommunityGroupReply.success(this.content)
@@ -269,6 +270,8 @@ class CommunityGroupService {
     await _modelServices.persistDetectedModelProtocol(
       service.id,
       resolution.protocol,
+      expectedConfigurationFingerprint: _modelServices
+          .modelConfigurationFingerprint(service),
     );
     return resolution.protocol;
   }

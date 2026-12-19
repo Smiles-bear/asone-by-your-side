@@ -57,6 +57,8 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
   int _total = 5;
   String _currentLabel = '准备中';
   bool _finished = false;
+  bool _saving = false;
+  bool _leaving = false;
   List<ModelCapabilityProbeResult>? _results;
   String? _error;
 
@@ -73,9 +75,13 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
         configData: widget.configData,
         discoveryCapabilities: widget.discoveryCapabilities,
       );
+      if (!mounted || _leaving) {
+        session.cancel();
+        return;
+      }
       _session = session;
       session.onProgress = (completed, total, label) {
-        if (!mounted) return;
+        if (!mounted || _leaving) return;
         setState(() {
           _completed = completed;
           _total = total;
@@ -84,17 +90,20 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
       };
 
       final results = await session.run();
-      if (!mounted) return;
+      if (!mounted || _leaving) return;
 
       if (results != null) {
-        // 检测成功，保存配置和能力快照
+        // 落库期间禁止取消，避免已经保存却向上一页报告取消。
+        setState(() => _saving = true);
         final saved = await _api.saveCapabilitySnapshot(
           serviceId: widget.serviceId,
+          expectedConfigurationFingerprint: session.configurationFingerprint,
           configData: widget.configData,
           results: results,
           resolvedProtocol: session.resolvedProtocol,
         );
         if (!mounted) return;
+        _saving = false;
         if (saved) {
           setState(() {
             _finished = true;
@@ -117,33 +126,36 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
         });
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || _leaving) return;
       setState(() {
+        _saving = false;
         _finished = true;
         _error = '检测未完成，请检查配置和网络后重试';
       });
     }
   }
 
-  void _cancel() {
-    _session?.cancel();
-    if (mounted) Navigator.pop(context, false);
+  void _close() {
+    if (_saving || _leaving) return;
+    _leaving = true;
+    if (!_finished) _session?.cancel();
+    Navigator.pop(context, _results != null);
   }
 
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: _finished,
+      canPop: false,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && !_finished) _cancel();
+        if (!didPop) _close();
       },
       child: Scaffold(
         appBar: AsOneAppBar(
           title: '检测模型能力',
           leading: AsOneIconButton(
             icon: AsOneIconName.close,
-            tooltip: '取消检测',
-            onPressed: _cancel,
+            tooltip: _finished ? '关闭' : '取消检测',
+            onPressed: _saving ? null : _close,
           ),
         ),
         body: _finished ? _buildResult() : _buildProgress(),
@@ -160,7 +172,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
           const CircularProgressIndicator(),
           const SizedBox(height: 24),
           Text(
-            '正在检测模型能力 $_completed/$_total',
+            _saving ? '正在保存配置' : '正在检测模型能力 $_completed/$_total',
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 12),
@@ -175,7 +187,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
           AsOneButton(
             label: '取消',
             icon: AsOneIconName.close,
-            onPressed: _cancel,
+            onPressed: _saving ? null : _close,
             tone: AsOneButtonTone.secondary,
           ),
         ],
@@ -215,7 +227,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
               const SizedBox(height: 12),
               AsOneButton(
                 label: '返回配置',
-                onPressed: () => Navigator.pop(context, false),
+                onPressed: _close,
                 tone: AsOneButtonTone.ghost,
               ),
             ],
@@ -245,7 +257,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
         AsOneButton(
           label: '完成',
           icon: AsOneIconName.check,
-          onPressed: () => Navigator.pop(context, true),
+          onPressed: _close,
           expand: true,
         ),
       ],

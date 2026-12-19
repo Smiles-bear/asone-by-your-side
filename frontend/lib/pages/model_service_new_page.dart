@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 
 import '../services/model_endpoint.dart';
 import '../services/provider_definition.dart';
-import '../theme/asone_theme.dart';
 import '../widgets/asone_app_bar.dart';
 import '../widgets/asone_button.dart';
 import '../widgets/asone_feedback.dart';
@@ -17,7 +16,7 @@ import 'capability_detection_page.dart';
 
 /// 新建模型配置页：官方预填地址可改，自定义为空。
 /// 只有"检测能力""扫描可用模型"两个按钮。
-/// 检测成功后点"完成"才保存配置并返回。
+/// 检测成功会自动保存配置，关闭结果页时通知列表刷新。
 class ModelServiceNewPage extends StatefulWidget {
   final ProviderDefinition provider;
   final ModelDiscoveryApi? discovery;
@@ -37,11 +36,19 @@ extension on _ModelServiceNewPageState {
       _apiKeyController.text.trim().isNotEmpty &&
       _baseUrlController.text.trim().isNotEmpty;
 
-  String? get _selectedModelId {
+  Map<String, dynamic>? get _selectedModel {
     final value = _modelNameController.text.trim();
-    return _discoveredModels.any((model) => model['id'] == value)
-        ? value
-        : null;
+    return _discoveredModels.where((model) => model['id'] == value).firstOrNull;
+  }
+
+  Map<String, String>? get _selectedModelCapabilities {
+    final capabilities = _selectedModel?['capabilities'];
+    if (capabilities is! Map) return null;
+    return {
+      for (final entry in capabilities.entries)
+        if (entry.key is String && entry.value is String)
+          entry.key as String: entry.value as String,
+    };
   }
 }
 
@@ -58,7 +65,6 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
   bool _obscureKey = true;
   String _protocolPreference = 'auto';
   List<Map<String, dynamic>> _discoveredModels = [];
-  Map<String, String>? _selectedModelCapabilities;
 
   bool get _isOfficial => widget.provider.official;
 
@@ -83,7 +89,6 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
     _discoveryRevision++;
     _discovering = false;
     _discoveredModels = [];
-    _selectedModelCapabilities = null;
   }
 
   /// 扫描可用模型
@@ -106,7 +111,6 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
     setState(() {
       _discovering = true;
       _discoveredModels = [];
-      _selectedModelCapabilities = null;
     });
 
     try {
@@ -151,17 +155,6 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
     }
   }
 
-  /// 选择模型后自动填入并收起列表
-  void _selectModelFromList(String modelId, Map<String, dynamic> modelData) {
-    final capabilities = modelData['capabilities'] as Map<String, dynamic>?;
-    setState(() {
-      _modelNameController.text = modelId;
-      _selectedModelCapabilities = capabilities?.map(
-        (k, v) => MapEntry(k, v.toString()),
-      );
-    });
-  }
-
   /// 检测能力：内存传递配置，检测成功后才保存
   Future<void> _detectCapabilities() async {
     if (!_formKey.currentState!.validate()) return;
@@ -201,12 +194,13 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
       if (!mounted) return;
 
       // 跳转检测页，传递配置数据和官方元数据
+      final capabilities = _selectedModelCapabilities;
       final detected = await Navigator.push<bool>(
         context,
         MaterialPageRoute(
           builder: (_) => CapabilityDetectionPage(
             configData: configData,
-            discoveryCapabilities: _selectedModelCapabilities,
+            discoveryCapabilities: capabilities,
           ),
         ),
       );
@@ -214,7 +208,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
       if (!mounted) return;
 
       if (detected == true) {
-        // 检测成功且用户点"完成"，配置和能力已在检测页保存，返回上一页刷新列表
+        // 配置和能力已在检测页保存，返回上一页刷新列表。
         Navigator.pop(context, true);
       }
       // 检测失败或取消，数据库无新记录，停留在当前页可重试
@@ -302,12 +296,7 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: _modelNameController,
-                    onChanged: (value) {
-                      if (value.trim() != _selectedModelId) {
-                        _selectedModelCapabilities = null;
-                      }
-                      setState(() {});
-                    },
+                    onChanged: (_) => setState(() {}),
                     decoration: const InputDecoration(
                       labelText: '模型名称',
                       hintText: '可选择或手动填写',
@@ -323,7 +312,8 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                   if (_discoveredModels.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String>(
-                      initialValue: _selectedModelId,
+                      initialValue: _selectedModel?['id'] as String?,
+                      isExpanded: true,
                       decoration: const InputDecoration(
                         labelText: '从接口返回的模型中选择',
                       ),
@@ -332,15 +322,15 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
                         for (final model in _discoveredModels)
                           DropdownMenuItem<String>(
                             value: model['id'] as String,
-                            child: Text(model['id'] as String),
+                            child: Text(
+                              model['id'] as String,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                       ],
                       onChanged: (value) {
                         if (value == null) return;
-                        final model = _discoveredModels.firstWhere(
-                          (item) => item['id'] == value,
-                        );
-                        _selectModelFromList(value, model);
+                        setState(() => _modelNameController.text = value);
                       },
                     ),
                   ],
@@ -363,37 +353,6 @@ class _ModelServiceNewPageState extends State<ModelServiceNewPage> {
               onPressed: canDetect ? _detectCapabilities : null,
               expand: true,
             ),
-
-            // 模型列表（扫描后展开）
-            if (_discoveredModels.isNotEmpty) ...[
-              const SizedBox(height: 24),
-              const Text(
-                '选择模型',
-                style: TextStyle(
-                  fontSize: 14,
-                  color: AsOneTheme.textSecondary,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 12),
-              AsOneSurface(
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(maxHeight: 300),
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: _discoveredModels.length,
-                  separatorBuilder: (_, __) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final model = _discoveredModels[index];
-                    final modelId = model['id'] as String;
-                    return ListTile(
-                      title: Text(modelId),
-                      onTap: () => _selectModelFromList(modelId, model),
-                    );
-                  },
-                ),
-              ),
-            ],
           ],
         ),
       ),

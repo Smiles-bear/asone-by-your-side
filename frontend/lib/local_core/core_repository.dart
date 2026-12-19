@@ -489,10 +489,11 @@ class CoreRepository
     );
     if (existingRows.isEmpty) throw StateError('模型服务不存在');
     final existing = existingRows.single;
+    final current = await _modelServiceFromRow(existing);
     final oldReference = existing['api_key_ref'] as String? ?? '';
     String? newReference;
-    if (fields.containsKey('api_key')) {
-      final apiKey = (fields['api_key'] as String).trim();
+    final apiKey = (fields['api_key'] as String?)?.trim() ?? current.apiKey;
+    if (apiKey != current.apiKey) {
       newReference = apiKey.isEmpty ? '' : _newSecretReference(id);
       if (newReference.isNotEmpty) {
         await _modelSecretStore.write(newReference, apiKey);
@@ -500,26 +501,37 @@ class CoreRepository
       updates['api_key'] = '';
       updates['api_key_ref'] = newReference;
     }
-    final count = await database.update(
-      'model_services',
-      updates,
-      where: 'id = ?',
-      whereArgs: [id],
-    );
-    if (count != 1) {
+    // 编辑页提交完整表单。仅名称或状态改变时保留已有的能力检测结果。
+    final next = ModelService.fromJson({
+      ...existing,
+      ...updates,
+      'api_key': apiKey,
+    });
+    final changed =
+        modelConfigurationFingerprint(current) !=
+        modelConfigurationFingerprint(next);
+    try {
+      await database.transaction((txn) async {
+        final count = await txn.update(
+          'model_services',
+          updates,
+          where: 'id = ? AND updated_at = ?',
+          whereArgs: [id, existing['updated_at']],
+        );
+        if (count != 1) throw StateError('模型配置已变化，请重新打开后保存');
+        if (changed) {
+          await txn.delete(
+            'model_capability_tests',
+            where: 'service_id = ?',
+            whereArgs: [id],
+          );
+        }
+      });
+    } catch (_) {
       if (newReference?.isNotEmpty ?? false) {
         await _modelSecretStore.delete(newReference!);
       }
-      throw StateError('模型服务不存在');
-    }
-    if (fields.keys.any(
-      const {'base_url', 'api_key', 'model', 'protocol_type'}.contains,
-    )) {
-      await database.delete(
-        'model_capability_tests',
-        where: 'service_id = ?',
-        whereArgs: [id],
-      );
+      rethrow;
     }
     if (newReference != null &&
         oldReference.isNotEmpty &&
@@ -701,14 +713,20 @@ class CoreRepository
   @override
   Future<ModelService> persistDetectedModelProtocol(
     String serviceId,
-    String protocolType,
-  ) async {
+    String protocolType, {
+    String? expectedConfigurationFingerprint,
+  }) async {
     if (!ProtocolType.allProtocols.contains(protocolType)) {
       throw ArgumentError.value(protocolType, 'protocolType', '协议尚未确定');
     }
     final services = await getModelServices();
     final service = services.where((item) => item.id == serviceId).firstOrNull;
     if (service == null) throw StateError('模型服务不存在');
+    final originalFingerprint = modelConfigurationFingerprint(service);
+    if (expectedConfigurationFingerprint != null &&
+        expectedConfigurationFingerprint != originalFingerprint) {
+      throw StateError('模型配置已变化，请重新检测');
+    }
     if (service.protocolType == protocolType) return service;
     if (service.protocolType != ProtocolType.auto) {
       throw StateError('模型服务协议与检测结果不一致');
@@ -729,6 +747,7 @@ class CoreRepository
     final fingerprint = modelConfigurationFingerprint(updated);
     final database = await _coreDatabase.open();
     await database.transaction((txn) async {
+      await _checkModelConfiguration(txn, serviceId, originalFingerprint);
       await txn.update(
         'model_services',
         {
@@ -741,8 +760,8 @@ class CoreRepository
       await txn.update(
         'model_capability_tests',
         {'configuration_fingerprint': fingerprint},
-        where: 'service_id = ?',
-        whereArgs: [serviceId],
+        where: 'service_id = ? AND configuration_fingerprint = ?',
+        whereArgs: [serviceId, originalFingerprint],
       );
     });
     return updated;
@@ -762,8 +781,8 @@ class CoreRepository
     final rows = await database.query(
       'model_capability_tests',
       columns: ['diagnosis_json'],
-      where: 'service_id = ?',
-      whereArgs: [serviceId],
+      where: 'service_id = ? AND configuration_fingerprint = ?',
+      whereArgs: [serviceId, modelConfigurationFingerprint(service)],
       orderBy: 'tested_at DESC',
     );
     for (final row in rows) {
@@ -771,7 +790,13 @@ class CoreRepository
         final decoded = jsonDecode(row['diagnosis_json'] as String? ?? '{}');
         final protocol = decoded is Map ? decoded['protocol'] as String? : null;
         if (protocol != null && ProtocolType.allProtocols.contains(protocol)) {
-          await persistDetectedModelProtocol(serviceId, protocol);
+          await persistDetectedModelProtocol(
+            serviceId,
+            protocol,
+            expectedConfigurationFingerprint: modelConfigurationFingerprint(
+              service,
+            ),
+          );
           return protocol;
         }
       } catch (_) {
@@ -811,7 +836,7 @@ class CoreRepository
       throw ArgumentError.value(verdict, 'verdict', '无效的能力测试结论');
     }
     final database = await _coreDatabase.open();
-    await database.insert('model_capability_tests', {
+    final row = {
       'service_id': serviceId,
       'capability': capability,
       'verdict': verdict,
@@ -821,7 +846,15 @@ class CoreRepository
       'configuration_fingerprint': configurationFingerprint,
       'detail': detail,
       'tested_at': _now(),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    };
+    await database.transaction((txn) async {
+      await _checkModelConfiguration(txn, serviceId, configurationFingerprint);
+      await txn.insert(
+        'model_capability_tests',
+        row,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
   }
 
   /// 原子替换某个服务的完整能力快照。
@@ -856,6 +889,7 @@ class CoreRepository
     }
     final database = await _coreDatabase.open();
     await database.transaction((txn) async {
+      await _checkModelConfiguration(txn, serviceId, configurationFingerprint);
       await txn.delete(
         'model_capability_tests',
         where: 'service_id = ? AND capability != ?',
@@ -865,6 +899,25 @@ class CoreRepository
         await txn.insert('model_capability_tests', row);
       }
     });
+  }
+
+  Future<void> _checkModelConfiguration(
+    DatabaseExecutor txn,
+    String serviceId,
+    String fingerprint,
+  ) async {
+    final rows = await txn.query(
+      'model_services',
+      where: 'id = ?',
+      whereArgs: [serviceId],
+    );
+    if (rows.isEmpty ||
+        modelConfigurationFingerprint(
+              await _modelServiceFromRow(rows.single),
+            ) !=
+            fingerprint) {
+      throw StateError('模型配置已变化，请重新检测');
+    }
   }
 
   @override

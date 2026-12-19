@@ -4,13 +4,15 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('ProtocolType keeps the protocol vocabulary stable', () {
     expect(ProtocolType.auto, 'auto');
-    expect(ProtocolType.allProtocols, [
+    const commonProtocols = [
       'openai_chat',
       'openai_responses',
       'anthropic_messages',
       'gemini',
-    ]);
-    expect(ProtocolType.autoCandidates, ProtocolType.allProtocols);
+    ];
+    expect(ProtocolType.autoCandidates, commonProtocols);
+    expect(ProtocolType.allProtocols, [...commonProtocols, 'dashscope_text']);
+    expect(ProtocolType.isValid('dashscope_text'), isTrue);
     expect(ProtocolType.isValid('gemini'), isTrue);
     expect(ProtocolType.isValid('auto'), isTrue);
     expect(ProtocolType.isValid('nope'), isFalse);
@@ -120,6 +122,7 @@ class _FakeCapabilityDetection implements CapabilityDetectionApi {
   @override
   Future<bool> saveCapabilitySnapshot({
     String? serviceId,
+    String? expectedConfigurationFingerprint,
     Map<String, dynamic>? configData,
     required List<ModelCapabilityProbeResult> results,
     required String resolvedProtocol,
@@ -133,6 +136,9 @@ class _FakeCapabilityDetection implements CapabilityDetectionApi {
 }
 
 class _FakeSession implements CapabilityDetectionSessionApi {
+  @override
+  String? get configurationFingerprint => null;
+
   @override
   void Function(int completed, int total, String label)? onProgress;
 

@@ -55,53 +55,61 @@ class ModelDiscoveryService implements ModelDiscoveryApi {
     required String apiKey,
     String protocolType = ProtocolType.auto,
   }) async {
-    final protocols = protocolType == ProtocolType.auto
-        ? ProtocolType.autoCandidates
-        : [protocolType];
+    final target = normalizeModelBaseUrl(baseUrl);
+    // 用户可能直接粘贴推理端点。只在扫描时去掉端点后缀，保留原始聊天地址。
+    final uri = Uri.parse(target);
+    final base = uri
+        .replace(
+          path: uri.path.replaceFirst(
+            RegExp(
+              r'/(?:chat/completions|responses|messages)$',
+              caseSensitive: false,
+            ),
+            '',
+          ),
+        )
+        .toString();
+    final candidates = modelProtocolCandidates(
+      baseUrl: target,
+      modelId: '',
+      preference: protocolType,
+    );
+    // Chat 与 Responses 的列表地址和鉴权完全一致，自动模式只请求一次。
+    final protocols = candidates.contains(ProtocolType.openaiChat)
+        ? candidates.where((p) => p != ProtocolType.openaiResponses)
+        : candidates;
     DioException? lastError;
+    int? accessError;
     var receivedReadablePayload = false;
 
     for (final protocol in protocols) {
       final adapter = AdapterRegistry.instance.get(protocol);
+      final gemini = protocol == ProtocolType.gemini;
       final endpoints = switch (protocol) {
-        ProtocolType.anthropicMessages => [
-          modelEndpointUri(baseUrl, 'v1/models').toString(),
-          modelEndpointUri(baseUrl, 'models').toString(),
-        ],
+        ProtocolType.anthropicMessages ||
         ProtocolType.openaiChat ||
-        ProtocolType.openaiResponses => endpointVariants(baseUrl, 'models'),
-        _ => [modelEndpointUri(baseUrl, 'models').toString()],
-      }.toSet().toList(growable: false);
+        ProtocolType.openaiResponses => endpointVariants(base, 'models'),
+        ProtocolType.gemini => {
+          joinEndpoint(protocolModelBaseUrl(base, protocol), 'models'),
+          joinEndpoint(base, 'models'),
+        },
+        _ => [joinEndpoint(base, 'models')],
+      };
       for (final endpoint in endpoints) {
         try {
           final response = await _dio.get<dynamic>(
             endpoint,
-            options: Options(headers: adapter.headers(baseUrl, apiKey)),
+            options: Options(headers: adapter.headers(base, apiKey.trim())),
           );
-          final payload = response.data;
-          if (payload is! Map) continue;
+          final payload = jsonObject(response.data);
+          final rawModels = payload?[gemini ? 'models' : 'data'];
+          if (rawModels is! List) continue;
           receivedReadablePayload = true;
-          final rawModels = protocol == ProtocolType.gemini
-              ? (payload['models'] as List? ?? const [])
-              : (payload['data'] as List? ?? const []);
-          final models = rawModels
-              .whereType<Map>()
-              .where((raw) {
-                if (protocol != ProtocolType.gemini) return true;
-                final methods = raw['supportedGenerationMethods'];
-                return methods is! List || methods.contains('generateContent');
-              })
-              .map((raw) {
-                final item = raw.cast<String, dynamic>();
-                final rawId = item['id'] ?? item['name'];
-                final id = rawId?.toString().replaceFirst(
-                  RegExp(r'^models/'),
-                  '',
-                );
-                return {...item, if (id != null && id.isNotEmpty) 'id': id};
-              })
-              .where((item) => (item['id'] as String?)?.isNotEmpty == true)
-              .toList();
+          final models = modelListEntries(
+            rawModels,
+            gemini: gemini,
+            allowName: true,
+          ).toList();
           if (models.isNotEmpty) {
             models.sort(
               (a, b) => (a['id'] as String).compareTo(b['id'] as String),
@@ -110,14 +118,24 @@ class ModelDiscoveryService implements ModelDiscoveryApi {
           }
         } on DioException catch (error) {
           lastError = error;
+          final status = error.response?.statusCode;
+          if (status == 401 || status == 403 || status == 429) {
+            accessError ??= status;
+          }
         }
       }
     }
 
     if (receivedReadablePayload) return const [];
-    final statusCode = lastError?.response?.statusCode;
+    final statusCode = accessError ?? lastError?.response?.statusCode;
     if (statusCode == 401 || statusCode == 403) {
       throw const ModelEndpointException('认证失败，请检查 API Key');
+    }
+    if (statusCode == 429) {
+      throw const ModelEndpointException('额度不足或请求受限，请检查账户额度');
+    }
+    if (lastError == null) {
+      throw const ModelEndpointException('接口未返回模型列表，请检查 API 地址或手动填写模型名称');
     }
     if (statusCode != null) {
       throw ModelEndpointException('模型服务请求失败（HTTP $statusCode）');

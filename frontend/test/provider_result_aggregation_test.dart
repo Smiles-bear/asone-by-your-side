@@ -622,18 +622,25 @@ void main() {
           'role': 'assistant',
           '_provider_continuation': response.nativeContinuation,
         },
-        for (final call in response.toolCalls)
+        for (final (index, call) in response.toolCalls.indexed)
           {
             'role': 'tool',
             'tool_call_id': call.id,
-            'content': 'synthetic-success',
+            'content': index == 0 ? 'synthetic-success' : 'synthetic-failure',
           },
       ]);
       final contents = replay['contents'] as List;
+      expect(contents, hasLength(2));
+      expect(contents[1]['role'], 'user');
+      expect(contents[1]['parts'], hasLength(2));
       final responses = [
         contents[1]['parts'][0]['functionResponse'],
-        contents[2]['parts'][0]['functionResponse'],
+        contents[1]['parts'][1]['functionResponse'],
       ];
+      expect(responses.map((item) => item['response']['result']), [
+        'synthetic-success',
+        'synthetic-failure',
+      ]);
       expect(
         responses.every(
           (value) => value['name'] == 'lookup' && !value.containsKey('id'),

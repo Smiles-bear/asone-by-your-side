@@ -20,6 +20,7 @@ class CapabilityDetectionSession implements CapabilityDetectionSessionApi {
   CapabilityDetectionSession({
     required this.service,
     required this.providerId,
+    this.configurationFingerprint,
     this.discoveryCapabilities,
     ModelCapabilityProbe? probe,
     this.itemTimeout = const Duration(seconds: 30),
@@ -31,6 +32,8 @@ class CapabilityDetectionSession implements CapabilityDetectionSessionApi {
   }
 
   final String sessionId;
+  @override
+  final String? configurationFingerprint;
   final ModelService service;
   final String providerId;
 

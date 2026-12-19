@@ -27,6 +27,9 @@ abstract interface class CapabilityDetectionSessionApi {
 
   /// 检测中实际解析出的协议名（未解析时为空字符串）。
   String get resolvedProtocol;
+
+  /// 检测开始时已保存配置的指纹。新建配置没有持久化记录。
+  String? get configurationFingerprint;
 }
 
 /// 模型能力检测契约：创建会话、保存能力快照、单项快速测试。
@@ -45,6 +48,7 @@ abstract interface class CapabilityDetectionApi {
   /// 保存能力快照：新建模式首次保存配置+能力，编辑模式只保存能力。
   Future<bool> saveCapabilitySnapshot({
     String? serviceId,
+    String? expectedConfigurationFingerprint,
     Map<String, dynamic>? configData,
     required List<ModelCapabilityProbeResult> results,
     required String resolvedProtocol,

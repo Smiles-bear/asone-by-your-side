@@ -43,27 +43,17 @@ List<String> endpointVariants(String baseUrl, String path) {
   if (Uri.tryParse(normalized)?.path.endsWith('/$path') == true) {
     return [normalized];
   }
-  final primary = joinEndpoint(baseUrl, path);
-  final base = baseUrl.trim();
-  final hasV1 = base.contains('/v1') || base.endsWith('/v1');
-
-  final variants = <String>[];
-  if (!hasV1) {
-    // 许多中转站的根路径是网页，即使 POST 也会返回 200 HTML。
-    // 因此先走标准 /v1 端点，404 时由调用方回退原始端点。
-    final withV1 = joinEndpoint('$base/v1', path);
-    variants.add(withV1);
-    if (!variants.contains(primary)) variants.add(primary);
-  } else {
-    variants.add(primary);
-    // 原始 base 含 /v1，补一个去掉 /v1 的变体。
-    final withoutV1 = base.replaceAll(RegExp(r'/v1(?=/|$)'), '');
-    if (withoutV1 != base && withoutV1.isNotEmpty) {
-      final noV1 = joinEndpoint(withoutV1, path);
-      if (!variants.contains(noV1)) variants.add(noV1);
-    }
+  final primary = joinEndpoint(normalized, path);
+  final basePath = Uri.parse(normalized).path;
+  // 版本判断只查看路径，不能把主机名 v1.example 或中转前缀当作可删除的版本。
+  if (basePath.endsWith('/v1')) {
+    return [
+      primary,
+      joinEndpoint(normalized.substring(0, normalized.length - 3), path),
+    ];
   }
-  return variants;
+  if (basePath.contains('/v1')) return [primary];
+  return [joinEndpoint('$normalized/v1', path), primary];
 }
 
 /// Shared endpoint policy for every production and capability request.
@@ -126,6 +116,32 @@ String contentText(dynamic content) {
     }
   }
   return parts.join();
+}
+
+/// Gemini and Claude return one batch of results per assistant message.
+/// Reorder only when every ID is unambiguous. Never join across a turn or
+/// silently discard unmatched, duplicate or legacy results.
+List<Map<String, Object?>> toolResultsInCallOrder(
+  List<Map<String, Object?>> messages,
+  int start,
+  Iterable<Object?> callIds,
+) {
+  if (start == 0 || messages[start - 1]['role'] != 'assistant') {
+    return [messages[start]];
+  }
+  var end = start + 1;
+  while (end < messages.length && messages[end]['role'] == 'tool') {
+    end++;
+  }
+  final results = messages.sublist(start, end);
+  if (results.length == 1) return results;
+  final ids = callIds.whereType<String>().where((id) => id.isNotEmpty).toList();
+  if (ids.length != results.length || ids.toSet().length != ids.length) {
+    return results;
+  }
+  final byId = {for (final result in results) result['tool_call_id']: result};
+  if (!ids.every(byId.containsKey)) return results;
+  return [for (final id in ids) byId[id]!];
 }
 
 /// 尝试把响应体解析为 Map。支持 JSON 字符串被包裹一层的情况（递归两层）。

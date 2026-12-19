@@ -78,8 +78,18 @@ class DemoModelServiceStore implements ModelServiceRepositoryApi {
   @override
   Future<ModelService> persistDetectedModelProtocol(
     String serviceId,
-    String protocolType,
-  ) async => updateModelService(serviceId, {'protocol_type': protocolType});
+    String protocolType, {
+    String? expectedConfigurationFingerprint,
+  }) async {
+    final row = _rowById(serviceId);
+    if (row == null) throw StateError('模型服务不存在');
+    if (expectedConfigurationFingerprint != null &&
+        expectedConfigurationFingerprint !=
+            modelConfigurationFingerprint(ModelService.fromJson(row))) {
+      throw StateError('模型配置已变化，请重新检测');
+    }
+    return updateModelService(serviceId, {'protocol_type': protocolType});
+  }
 
   @override
   Future<String?> recoverDetectedModelProtocol(String serviceId) async {

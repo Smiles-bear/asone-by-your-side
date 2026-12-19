@@ -66,8 +66,13 @@ class AsOneBottomSheet {
   static Future<T?> showActions<T>(
     BuildContext context, {
     String? title,
+    bool scrollable = false,
     required List<AsOneSheetAction<T>> actions,
   }) {
+    final tiles = [
+      for (final action in actions)
+        _SheetActionTile<T>(key: action.key, action: action),
+    ];
     return showModalBottomSheet<T>(
       context: context,
       useSafeArea: true,
@@ -101,9 +106,10 @@ class AsOneBottomSheet {
                 child: Text(title, style: AsOneTheme.sectionTitleStyle),
               ),
             ],
-            ...actions.map(
-              (action) => _SheetActionTile<T>(key: action.key, action: action),
-            ),
+            if (scrollable)
+              Flexible(child: ListView(shrinkWrap: true, children: tiles))
+            else
+              ...tiles,
             const SizedBox(height: 4),
             _SheetCancelTile(onTap: () => Navigator.pop(context)),
           ],

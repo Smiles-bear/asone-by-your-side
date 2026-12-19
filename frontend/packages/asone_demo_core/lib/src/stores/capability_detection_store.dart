@@ -21,6 +21,7 @@ class DemoCapabilityDetection implements CapabilityDetectionApi {
   @override
   Future<bool> saveCapabilitySnapshot({
     String? serviceId,
+    String? expectedConfigurationFingerprint,
     Map<String, dynamic>? configData,
     required List<ModelCapabilityProbeResult> results,
     required String resolvedProtocol,
@@ -47,6 +48,9 @@ class DemoCapabilityDetection implements CapabilityDetectionApi {
 }
 
 class _DemoCapabilityDetectionSession implements CapabilityDetectionSessionApi {
+  @override
+  String? get configurationFingerprint => null;
+
   static const List<(String, String)> _capabilities = [
     ('text_chat', '文本对话'),
     ('streaming', '流式输出'),

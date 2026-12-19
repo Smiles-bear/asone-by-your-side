@@ -17,8 +17,9 @@ abstract interface class ModelServiceRepositoryApi {
 
   Future<ModelService> persistDetectedModelProtocol(
     String serviceId,
-    String protocolType,
-  );
+    String protocolType, {
+    String? expectedConfigurationFingerprint,
+  });
 
   Future<String?> recoverDetectedModelProtocol(String serviceId);
 

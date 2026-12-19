@@ -96,6 +96,9 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
       );
     }
 
+    final originalFingerprint = serviceId == null
+        ? null
+        : _modelServices.modelConfigurationFingerprint(service);
     final effectiveProviderId = _effectiveProviderId(
       service.providerId,
       service.baseUrl,
@@ -135,6 +138,7 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
 
     return CapabilityDetectionSession(
       service: service,
+      configurationFingerprint: originalFingerprint,
       providerId: service.providerId,
       discoveryCapabilities: metadata,
       probe: ModelCapabilityProbe(),
@@ -144,6 +148,7 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
   @override
   Future<bool> saveCapabilitySnapshot({
     String? serviceId,
+    String? expectedConfigurationFingerprint,
     Map<String, dynamic>? configData,
     required List<ModelCapabilityProbeResult> results,
     required String resolvedProtocol,
@@ -169,10 +174,16 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
       if (serviceId == null) return false;
 
       var service = await _findService(serviceId);
+      if (expectedConfigurationFingerprint != null &&
+          _modelServices.modelConfigurationFingerprint(service) !=
+              expectedConfigurationFingerprint) {
+        return false;
+      }
       if (service.protocolType == ProtocolType.auto) {
         service = await _modelServices.persistDetectedModelProtocol(
           serviceId,
           resolvedProtocol,
+          expectedConfigurationFingerprint: expectedConfigurationFingerprint,
         );
       } else if (service.protocolType != resolvedProtocol) {
         return false;
@@ -233,6 +244,8 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
       persistedService = await _modelServices.persistDetectedModelProtocol(
         serviceId,
         probe.resolvedProtocol,
+        expectedConfigurationFingerprint: _modelServices
+            .modelConfigurationFingerprint(service),
       );
     }
 

@@ -11,6 +11,99 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('完整表单只改名称保留能力，换密钥后旧会话和迟到的探测不能污染新配置', () async {
+    sqfliteFfiInit();
+    final root = await Directory.systemTemp.createTemp('community-model-');
+    final database = CoreDatabase.forTesting(
+      databaseFactory: databaseFactoryFfi,
+      supportDirectoryProvider: () async => root,
+    );
+    addTearDown(() async {
+      await database.close();
+      await root.delete(recursive: true);
+    });
+    final core = PublicCore(database: database);
+    await core.open();
+    final repo = core.modelServices;
+    final data = {
+      'name': '配置',
+      'base_url': 'https://service.example/v1',
+      'api_key': 'fixture-one',
+      'model': 'test-model',
+      'protocol_type': ProtocolType.auto,
+    };
+    final original = await repo.createModelService(data);
+    final id = original.id;
+    final session = await core.capabilityDetection
+        .createCapabilityDetectionSession(serviceId: id);
+    final oldFingerprint = session.configurationFingerprint!;
+    Future<void> writeTest(String fingerprint) => repo.saveModelCapabilityTest(
+      serviceId: id,
+      capability: 'text_chat',
+      verdict: 'supported',
+      elapsedMs: 3,
+      configurationFingerprint: fingerprint,
+    );
+    await writeTest(oldFingerprint);
+    await repo.updateModelService(id, {...data, 'name': '改名'});
+    expect(
+      (await repo.getModelCapabilityTests(id)).single['verdict'],
+      'supported',
+    );
+    final updated = await repo.updateModelService(id, {
+      'api_key': 'fixture-two',
+    });
+    expect(await repo.getModelCapabilityTests(id), isEmpty);
+    expect(updated.apiKey, 'fixture-two');
+    final nextFingerprint = repo.modelConfigurationFingerprint(updated);
+    await writeTest(nextFingerprint);
+    final saved = await core.capabilityDetection.saveCapabilitySnapshot(
+      serviceId: id,
+      expectedConfigurationFingerprint: oldFingerprint,
+      results: const [],
+      resolvedProtocol: ProtocolType.gemini,
+    );
+    expect(saved, isFalse);
+    await expectLater(
+      repo.persistDetectedModelProtocol(
+        id,
+        ProtocolType.gemini,
+        expectedConfigurationFingerprint: oldFingerprint,
+      ),
+      throwsStateError,
+    );
+    await expectLater(writeTest(oldFingerprint), throwsStateError);
+    await expectLater(
+      repo.replaceModelCapabilitySnapshot(
+        serviceId: id,
+        configurationFingerprint: oldFingerprint,
+        tests: const [],
+      ),
+      throwsStateError,
+    );
+    expect(
+      (await repo.getModelServices()).single.protocolType,
+      ProtocolType.auto,
+    );
+    expect(
+      (await repo.getModelCapabilityTests(
+        id,
+      )).single['configuration_fingerprint'],
+      nextFingerprint,
+    );
+    await repo.persistDetectedModelProtocol(
+      id,
+      ProtocolType.openaiChat,
+      expectedConfigurationFingerprint: nextFingerprint,
+    );
+    expect(
+      (await repo.getModelCapabilityTests(id)).single['verdict'],
+      'supported',
+    );
+    await repo.updateModelService(id, {'model': 'another-model'});
+    expect(await repo.getModelCapabilityTests(id), isEmpty);
+  });
+
   test('PublicCore 重开后保留 API 配置、助手、会话和基础消息', () async {
     sqfliteFfiInit();
     final root = await Directory.systemTemp.createTemp('public-core-');

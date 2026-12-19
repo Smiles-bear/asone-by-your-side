@@ -63,6 +63,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
   int _discoveryRevision = 0;
   bool _obscureKey = true;
   bool _testing = false;
+  int _verdictRevision = 0;
   String? _selectedModel;
   String _selectedProtocol = 'auto';
   String? _selectedProviderId;
@@ -108,9 +109,12 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
   }
 
   Future<void> _loadCapabilityVerdicts(String serviceId) async {
+    final revision = _verdictRevision;
     try {
       final results = await _modelServices.getModelCapabilityTests(serviceId);
-      if (!mounted) return;
+      if (!mounted || _hasUnsavedModelChange || revision != _verdictRevision) {
+        return;
+      }
       setState(() {
         _capabilityVerdicts = {
           for (final result in results)
@@ -141,6 +145,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     setState(() {
       _selectedProviderId = provider.id;
       _selectedModel = null;
+      _modelNameController.clear();
       _invalidateDiscovery();
       if (provider.official) {
         _nameController.text = provider.displayName;
@@ -158,6 +163,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
 
   void _invalidateDiscovery() {
     _discoveryRevision++;
+    _verdictRevision++;
     _discovering = false;
     _discoveredModels = [];
     _capabilityVerdicts = const {};
@@ -248,13 +254,14 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
       _modelNameController.text = modelId;
       _discoveredModels = [];
       if (_hasUnsavedModelChange) {
+        _verdictRevision++;
         _capabilityVerdicts = const {};
       }
     });
   }
 
   Future<void> _save() async {
-    if (_saving) return;
+    if (_saving || _testing) return;
     if (!_formKey.currentState!.validate()) return;
 
     final name = _nameController.text.trim();
@@ -283,11 +290,13 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     try {
       final data = {
         'name': name,
-        'base_url': baseUrl,
-        'api_key': apiKey,
-        'model': selectedModel,
-        'protocol_type': _selectedProtocol,
-        'provider_id': _selectedProviderId ?? 'custom',
+        if (!_isEditing || _hasUnsavedModelChange) ...{
+          'base_url': baseUrl,
+          'api_key': apiKey,
+          'model': selectedModel,
+          'protocol_type': _selectedProtocol,
+          'provider_id': _selectedProviderId ?? 'custom',
+        },
         'status': 'available',
       };
 
@@ -328,43 +337,74 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     final testType = await AsOneBottomSheet.showActions<String>(
       context,
       title: '选择单项测试',
-      actions: const [
+      scrollable: true,
+      actions: [
         AsOneSheetAction(
           value: 'text_chat',
-          label: '测试文本',
+          label: _testLabel('text_chat', '测试文本'),
           icon: AsOneIconName.message,
         ),
         AsOneSheetAction(
           value: 'vision_input',
-          label: '测试视觉',
+          label: _testLabel('vision_input', '测试视觉'),
           icon: AsOneIconName.image,
         ),
         AsOneSheetAction(
           value: 'audio_input',
-          label: '测试音频',
+          label: _testLabel('audio_input', '测试音频'),
           icon: AsOneIconName.microphone,
         ),
         AsOneSheetAction(
           value: 'client_tool_calling',
-          label: '测试工具',
+          label: _testLabel('client_tool_calling', '测试工具'),
           icon: AsOneIconName.settings,
         ),
         AsOneSheetAction(
           value: 'streaming',
-          label: '测试流式',
+          label: _testLabel('streaming', '测试流式'),
           icon: AsOneIconName.voice,
         ),
         AsOneSheetAction(
           value: 'structured_output',
-          label: '测试结构化',
+          label: _testLabel('structured_output', '测试结构化'),
           icon: AsOneIconName.developer,
         ),
       ],
     );
-    if (testType != null) await _runTest(serviceId, testType);
+    if (!mounted || testType == null) return;
+    if (testType == 'audio_input') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AsOneDialog(
+          title: '测试音频',
+          icon: asOneIconData(AsOneIconName.test),
+          content: Text('将向${widget.service!.name}发送一段内置测试音频，可能产生费用。不会使用你的录音。'),
+          actions: [
+            AsOneButton(
+              label: '取消',
+              tone: AsOneButtonTone.secondary,
+              onPressed: () => Navigator.pop(context, false),
+            ),
+            AsOneButton(
+              label: '开始检测',
+              onPressed: () => Navigator.pop(context, true),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    if (!mounted || _testing || _saving || _hasUnsavedModelChange) return;
+    await _runTest(serviceId, testType);
+  }
+
+  String _testLabel(String capability, String label) {
+    final verdict = _capabilityVerdicts[capability];
+    return verdict == null ? label : '$label · ${_verdictLabel(verdict)}';
   }
 
   Future<void> _runTest(String serviceId, String capability) async {
+    final revision = ++_verdictRevision;
     setState(() => _testing = true);
     try {
       final result = await _capabilities.quickTestCapability(
@@ -373,11 +413,12 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
       );
 
       if (!mounted) return;
+      setState(() => _testing = false);
+      if (_hasUnsavedModelChange || revision != _verdictRevision) return;
       final verdict = result['verdict'] as String? ?? 'unconfirmed';
-      setState(() {
-        _testing = false;
+      if (verdict != 'unconfirmed') {
         _capabilityVerdicts = {..._capabilityVerdicts, capability: verdict};
-      });
+      }
       await showDialog<void>(
         context: context,
         builder: (context) => AsOneDialog(
@@ -396,6 +437,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
     } catch (_) {
       if (!mounted) return;
       setState(() => _testing = false);
+      if (_hasUnsavedModelChange || revision != _verdictRevision) return;
       _toast('检测未完成，请稍后重试');
     }
   }
@@ -481,7 +523,9 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
           ),
           actions: [
             TextButton(
-              onPressed: _saving || _selectedModel == null ? null : _save,
+              onPressed: _saving || _testing || _selectedModel == null
+                  ? null
+                  : _save,
               child: _saving
                   ? const SizedBox(
                       width: 16,
@@ -600,12 +644,13 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
                       _selectedModel = value.trim().isEmpty
                           ? null
                           : value.trim();
+                      _verdictRevision++;
                       _capabilityVerdicts = const {};
                     });
                   }
                 },
                 decoration: const InputDecoration(
-                  labelText: '模型名称（可选）',
+                  labelText: '模型名称',
                   hintText: '可手动填写，不影响扫描模型列表',
                   border: OutlineInputBorder(),
                 ),
@@ -624,7 +669,7 @@ class _ModelServiceFormPageState extends State<ModelServiceFormPage> {
                 label: _testing ? '测试中…' : '单项测试',
                 icon: AsOneIconName.test,
                 loading: _testing,
-                onPressed: _testing ? null : _showTestMenu,
+                onPressed: _testing || _saving ? null : _showTestMenu,
                 tone: AsOneButtonTone.secondary,
                 expand: true,
               ),
