@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:asone_contracts/asone_contracts.dart';
 import 'package:dio/dio.dart';
@@ -22,12 +23,18 @@ import 'community_memory_page.dart';
 import 'community_assistant_settings.dart';
 import 'community_world_page.dart';
 import 'community_group_page.dart';
+import 'community_media.dart';
+import 'community_service_page.dart';
+import 'community_services.dart';
+import 'community_tools.dart';
+import 'community_voice.dart';
 import 'public_core.dart';
+
+part 'community_chat_media.dart';
 
 /// 社区版基础 API 聊天。
 ///
-/// 页面结构、输入栏、消息操作和错误反馈与正式版保持一致；社区版只执行
-/// 公开的文字 API 聊天与相关本地记忆，不加载语音、工具或后台主动能力。
+/// 沿用正式版输入栏，语音、生图和工具按当前助手的配置启用。
 class CommunityChatPage extends StatefulWidget {
   const CommunityChatPage({
     super.key,
@@ -42,7 +49,16 @@ class CommunityChatPage extends StatefulWidget {
   State<CommunityChatPage> createState() => _CommunityChatPageState();
 }
 
-class _CommunityChatPageState extends State<CommunityChatPage> {
+class _CommunityChatPageState extends State<CommunityChatPage>
+    with WidgetsBindingObserver {
+  final _voice = CommunityVoice();
+  final _media = CommunityMedia();
+  String? _activity;
+  ServiceProfile? _recordingProfile;
+  void _showActivity(String? value) {
+    if (mounted) setState(() => _activity = value);
+  }
+
   final _composer = TextEditingController();
   final _scrollController = ScrollController();
   final _attachmentMenuKey = GlobalKey();
@@ -63,12 +79,25 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _composer.addListener(_onDraftChanged);
     _load();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (!_sending) _cancelToken?.cancel();
+      unawaited(_cancelRecording());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_voice.dispose());
+    _media.close();
     _draftTimer?.cancel();
     unawaited(_persistDraft());
     _cancelToken?.cancel('页面已关闭');
@@ -209,6 +238,11 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
           icon: AsOneIconName.document,
         ),
         AnchoredPopupMenuEntry(
+          value: 'services',
+          label: '语音、生图与工具',
+          icon: AsOneIconName.voice,
+        ),
+        AnchoredPopupMenuEntry(
           value: 'memory',
           label: '记忆',
           icon: AsOneIconName.document,
@@ -232,6 +266,10 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
     );
     if (!mounted) return;
     switch (selected) {
+      case 'services':
+        if (_assistant case final assistant?) {
+          await openAssistantServices(context, assistant);
+        }
       case 'world':
         final assistant = _assistant;
         if (assistant == null) return;
@@ -286,7 +324,7 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
   }
 
   Future<void> _showAttachmentMenu() async {
-    if (_sending) return;
+    if (_sending || _activity != null) return;
     final selected = await showAnchoredPopupMenu<String>(
       context: context,
       anchorKey: _attachmentMenuKey,
@@ -294,6 +332,11 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
       rowHeight: 40,
       showDividers: true,
       entries: const [
+        AnchoredPopupMenuEntry(
+          value: 'generate',
+          label: '对话生图',
+          icon: AsOneIconName.image,
+        ),
         AnchoredPopupMenuEntry(
           value: '相机',
           label: '相机',
@@ -316,24 +359,24 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
         ),
       ],
     );
-    if (selected != null && mounted) _toast('$selected 暂未开放，敬请期待');
+    if (selected == null || !mounted) return;
+    if (selected == 'generate') return _generateImage();
+    _toast('$selected 暂未开放，敬请期待');
   }
 
-  Future<void> _send() async {
-    final text = _composer.text.trim();
+  Future<void> _send({String? transcript}) async {
+    final text = (transcript ?? _composer.text).trim();
     final conversation = _conversation;
     final core = OpenCoreBinding.instance;
-    if (text.isEmpty || _sending) return;
+    if (text.isEmpty || _sending || _activity != null) return;
     if (conversation == null || _service == null || core is! PublicCore) {
       _toast('请先从助手页面创建对话并配置可用的模型服务');
       return;
     }
     _draftTimer?.cancel();
-    await _persistDraft();
-    _cancelToken = CancelToken();
-    if (!mounted) return;
+    final cancel = _cancelToken = CancelToken();
     setState(() {
-      _composer.clear();
+      if (transcript == null) _composer.clear();
       _streamedReply = '';
       _error = null;
       _sending = true;
@@ -344,13 +387,27 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
 
     try {
       String? failure;
-      await core.chat.send(
+      final assistant = _assistant;
+      final chat = assistant == null
+          ? core.chat
+          : core.chatWithTools(
+              CommunityTools(
+                services: CommunityServices(assistant.id),
+                repository: core.repository,
+                conversationId: conversation.id,
+                cancel: cancel,
+                approve: _approveTool,
+              ),
+            );
+      await chat.send(
         conversationId: conversation.id,
         content: text,
         userAlreadyPersisted: false,
         cancelToken: _cancelToken,
+        onToolUse: (name) => _showActivity('正在调用工具 · $name'),
         onDelta: (delta) {
           if (!mounted) return;
+          if (_activity != null) _showActivity(null);
           setState(() => _streamedReply += delta);
           _scrollToBottom();
         },
@@ -368,13 +425,18 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
       if (mounted) setState(() => _error = _failureMessage(error.toString()));
     } finally {
       _cancelToken = null;
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _activity = null;
+        });
+      }
     }
   }
 
   Future<void> _stopSending() async {
-    if (!_sending) return;
     _cancelToken?.cancel('用户停止生成');
+    if (!_sending) await _cancelRecording();
   }
 
   String _failureMessage(String detail) {
@@ -400,6 +462,9 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
     'copy',
     'quote',
     if (message.role == MessageRole.user) 'edit',
+    if (message.role == MessageRole.assistant &&
+        message.content.trim().isNotEmpty)
+      'speak',
     if (message.role == MessageRole.assistant) 'regenerate',
     'delete',
   ];
@@ -408,6 +473,7 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
     final action = await AsOneBottomSheet.showActions<String>(
       context,
       title: '消息操作',
+      scrollable: true,
       actions: [
         for (final value in _actionsFor(message))
           AsOneSheetAction(
@@ -423,6 +489,7 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
 
   String _actionLabel(String action) => switch (action) {
     'copy' => '复制',
+    'speak' => '朗读',
     'quote' => '引用',
     'edit' => '编辑',
     'regenerate' => '重新生成',
@@ -432,6 +499,7 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
 
   AsOneIconName _actionIcon(String action) => switch (action) {
     'copy' => AsOneIconName.copy,
+    'speak' => AsOneIconName.voice,
     'quote' => AsOneIconName.message,
     'edit' => AsOneIconName.edit,
     'regenerate' => AsOneIconName.refresh,
@@ -444,6 +512,8 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
     String action,
   ) async {
     switch (action) {
+      case 'speak':
+        await _speak(message.content);
       case 'copy':
         await Clipboard.setData(ClipboardData(text: message.content));
         if (mounted) _toast('已复制');
@@ -638,21 +708,39 @@ class _CommunityChatPageState extends State<CommunityChatPage> {
                 ),
               ),
             ),
+          if (_activity != null)
+            ListTile(
+              dense: true,
+              leading: const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              title: Text(
+                _activity!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: TextButton(
+                onPressed: _stopSending,
+                child: const Text('停止'),
+              ),
+            ),
           KeyedSubtree(
             key: const Key('community-chat-composer'),
             child: AsOneChatInputBar(
               controller: _composer,
-              busy: _sending,
-              voiceEnabled: false,
+              busy: _sending || _activity != null,
+              voiceEnabled:
+                  _assistant != null && hasService && conversation != null,
               attachmentMenuOpen: false,
               onSend: _send,
               onStop: _stopSending,
               onAdd: _showAttachmentMenu,
-              onVoiceStart: () async => false,
-              onVoiceFinish: () async {},
-              onVoiceToText: () async {},
-              onVoiceCancel: () async {},
-              onVoiceAmplitude: () => const Stream<double>.empty(),
+              onVoiceStart: _startRecording,
+              onVoiceFinish: () => _finishRecording(send: true),
+              onVoiceToText: () => _finishRecording(send: false),
+              onVoiceCancel: _cancelRecording,
+              onVoiceAmplitude: _voice.level,
               addButtonKey: _attachmentMenuKey,
             ),
           ),
@@ -764,28 +852,31 @@ class _CommunityMessageBubble extends StatelessWidget {
       children: [
         if (message.attachments.isNotEmpty) ...[
           for (final attachment in message.attachments)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  AsOneIcon(
-                    attachment.isLink
-                        ? AsOneIconName.link
-                        : AsOneIconName.document,
-                    size: 17,
-                  ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
-                      attachment.name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+            if (attachment.mimeType?.startsWith('image/') == true)
+              _StoredImage(messageId: message.id, attachmentId: attachment.id)
+            else
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AsOneIcon(
+                      attachment.isLink
+                          ? AsOneIconName.link
+                          : AsOneIconName.document,
+                      size: 17,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        attachment.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
         ],
         if (message.reasoning?.trim().isNotEmpty == true) ...[
           const Text(

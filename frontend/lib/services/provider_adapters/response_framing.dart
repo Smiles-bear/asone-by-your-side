@@ -5,8 +5,55 @@ import 'package:xml/xml.dart';
 
 import 'protocol_types.dart';
 import 'tool_argument_parser.dart';
+import 'upstream_failure_policy.dart';
 
 const maxProviderResponseBytes = 32 * 1024 * 1024;
+
+/// An HTTP success carrying a gateway failure instead of a model payload.
+/// Never retain the provider body in the exception.
+final class GatewayReadTimeout extends FormatException {
+  const GatewayReadTimeout() : super('upstream_read_timeout');
+}
+
+final _gatewayReadTimeoutCause = RegExp(r'^(?:上游网络错误\s*[:：]\s*)?ReadTimeout$');
+
+bool _isGatewayReadTimeout(Object? decoded) {
+  if (decoded is! Map || decoded.length != 1) return false;
+  final detail = decoded['detail'];
+  if (detail is! Map || detail.length != 1) return false;
+  final error = detail['error'];
+  if (error is! Map || error['code'] != 'upstream_error') return false;
+  final type = error['type'];
+  if (type != null && type != 'xlh_gateway_error') return false;
+  final xlh = error['xlh'];
+  if (xlh is! Map) return false;
+  // Do not let the outer upstream_error hide a more specific nested code.
+  const timeoutCodes = {'upstream_error', 'xlh_gateway_error', 'ReadTimeout'};
+  for (final key in const ['code', 'type']) {
+    final value = xlh[key];
+    if (value != null && !timeoutCodes.contains(value)) return false;
+  }
+  final cause = xlh['upstream'];
+  if (cause is! String || !_gatewayReadTimeoutCause.hasMatch(cause.trim())) {
+    return false;
+  }
+  // A gateway may also report a semantic rejection. Do not override it or
+  // inspect model output, request echoes or unrelated response metadata.
+  for (final source in [error, xlh]) {
+    for (final key in const ['message', 'reason', 'detail']) {
+      final reason = source[key];
+      if (reason == null) continue;
+      if (reason is! String ||
+          !UpstreamFailurePolicy.isTransient(
+            code: 'upstream_error',
+            reason: reason,
+          )) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 /// A validated complete SVG document. It is deliberately not a protocol frame.
 class ProviderDirectSvg {
@@ -93,6 +140,10 @@ Stream<Object> providerResponseItems(
             sink.add(ProviderDirectSvg(_completeSvg(body.toString())));
           } else if (jsonMode == true) {
             final decoded = decodeStrictProviderJson(body.toString());
+            if (protocol == ProtocolType.openaiChat &&
+                _isGatewayReadTimeout(decoded)) {
+              throw const GatewayReadTimeout();
+            }
             final frames = decoded is List ? decoded : [decoded];
             if ((decoded is List && protocol != ProtocolType.gemini) ||
                 frames.any(
@@ -111,6 +162,8 @@ Stream<Object> providerResponseItems(
               throw const FormatException('unsupported_response_format');
             }
           }
+        } on GatewayReadTimeout catch (error) {
+          sink.addError(error);
         } on FormatException {
           sink.addError(
             FormatException(

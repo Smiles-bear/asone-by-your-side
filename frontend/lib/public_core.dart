@@ -18,6 +18,7 @@ import 'community_memory_service.dart';
 import 'community_world_service.dart';
 import 'local_core/world/world_entry_store.dart';
 import 'community_chat_context_compiler.dart';
+import 'community_tools.dart';
 import 'community_group_context_builder.dart';
 import 'community_group_round_engine.dart';
 import 'community_group_service.dart';
@@ -47,11 +48,12 @@ class PublicCore implements OpenCore {
       memories: memories,
       worlds: worlds,
     );
+    _chatDio = chatDio ?? Dio();
     chat = LocalChatService(
       coreDatabase: this.database,
       coreRepository: repository,
       contextCompiler: chatContext,
-      dio: chatDio,
+      dio: _chatDio,
     );
     messages = MessageContractFacade(repository);
     groupRooms = GroupRoomRepository(coreDatabase: this.database);
@@ -107,6 +109,21 @@ class PublicCore implements OpenCore {
   late final CommunityWorldService worldOrganizer;
   late final CommunityChatContextCompiler chatContext;
   late final LocalChatService chat;
+  late final Dio _chatDio;
+
+  LocalChatService chatWithTools(CommunityTools tools) => LocalChatService(
+    coreDatabase: database,
+    coreRepository: repository,
+    contextCompiler: CommunityChatContextCompiler(
+      repository: repository,
+      memories: memories,
+      worlds: worlds,
+      enableTools: true,
+    ),
+    dio: _chatDio,
+    toolRuntimeService: tools,
+    toolSchemaStrategy: tools,
+  );
   @override
   late final MessageContractFacade messages;
   late final GroupRoomRepository groupRooms;

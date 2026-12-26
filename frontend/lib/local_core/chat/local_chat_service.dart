@@ -19,6 +19,8 @@ import '../../services/provider_adapters/provider_usage.dart';
 import '../../services/provider_adapters/protocol_context_recorder.dart';
 import '../../services/provider_adapters/protocol_types.dart';
 import '../../services/provider_adapters/upstream_failure_policy.dart';
+import '../../services/provider_adapters/response_framing.dart'
+    show GatewayReadTimeout;
 import '../../services/debug_logger.dart';
 import '../../services/official_model_token_limits.dart';
 import '../../services/user_facing_error_policy.dart';
@@ -1578,6 +1580,7 @@ class LocalChatService {
     } catch (error) {
       watch.stop();
       if (cancelToken?.isCancelled ?? false) rethrow;
+      if (response?.statusCode == 200 && error is GatewayReadTimeout) rethrow;
       DebugLogger.instance.error(
         '模型流传输中断',
         tag: 'LocalChat',

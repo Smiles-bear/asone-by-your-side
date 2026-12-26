@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'public_core.dart';
 import 'community_diary_page.dart';
 import 'community_import_page.dart';
+import 'community_service_page.dart';
 
 /// 社区版"我的"页：沿用正式版的个人信息卡片和设置分组，只展示公开能力。
 class DemoProfilePage extends StatelessWidget {
@@ -107,7 +108,7 @@ class DemoProfilePage extends StatelessWidget {
           ),
           const SizedBox(height: 16),
           const Text(
-            '聊天、群聊、记忆、模型服务和导入数据保存在本机；语音、设备控制和后台主动能力暂未开放。',
+            '聊天、群聊、记忆、模型服务和导入数据保存在本机。语音、生图和工具可按助手配置。',
             style: TextStyle(fontSize: 13, height: 1.5),
           ),
           const SizedBox(height: 16),
@@ -120,6 +121,13 @@ class DemoProfilePage extends StatelessWidget {
                 title: '模型服务',
                 subtitle: '管理多个 API 模型配置',
                 onTap: () => _open(context, const ModelServiceListPage()),
+              ),
+              AsOneSettingsTile(
+                key: const Key('community-service-picker'),
+                icon: AsOneIconName.voice,
+                title: '语音、生图与工具',
+                subtitle: '为每位助手单独配置',
+                onTap: () => _open(context, const CommunityServicePicker()),
               ),
               AsOneSettingsTile(
                 key: const Key('community-profile-import-chat'),
@@ -150,7 +158,7 @@ class DemoProfilePage extends StatelessWidget {
               const AsOneSettingsTile(
                 icon: AsOneIconName.key,
                 title: '本地数据与隐私',
-                subtitle: 'API 密钥由系统安全存储保管；聊天数据仅保存在本机。',
+                subtitle: '密钥由系统安全存储保管。请求会发给你选择的第三方服务。',
                 onTap: null,
               ),
               AsOneSettingsTile(
@@ -182,6 +190,15 @@ class CommunitySettingsPage extends StatelessWidget {
             label: '社区版已开放',
             children: [
               AsOneSettingsTile(
+                icon: AsOneIconName.voice,
+                title: '语音、生图与工具',
+                subtitle: '语音合成、输入转写、对话生图、基础工具和 MCP',
+                onTap: () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(builder: communityServiceBuilder),
+                ),
+              ),
+              AsOneSettingsTile(
                 icon: AsOneIconName.sliders,
                 title: '模型服务',
                 subtitle: '管理多个 API 模型配置',
@@ -197,12 +214,6 @@ class CommunitySettingsPage extends StatelessWidget {
           const AsOneSettingsSection(
             label: '暂未开放',
             children: [
-              AsOneSettingsTile(
-                icon: AsOneIconName.voice,
-                title: '语音服务',
-                subtitle: '社区版暂未开放',
-                enabled: false,
-              ),
               AsOneSettingsTile(
                 icon: AsOneIconName.data,
                 title: '后台主动能力与设备控制',

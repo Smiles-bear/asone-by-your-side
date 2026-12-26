@@ -9,6 +9,7 @@ import 'adapter_types.dart';
 import 'adapter_helpers.dart';
 import 'adapter_registry.dart';
 import 'incremental_sse_decoder.dart';
+import 'response_framing.dart' show GatewayReadTimeout;
 import 'model_protocol_adapter.dart';
 import 'model_output_contract.dart';
 import 'model_output_length_failure.dart';
@@ -1237,6 +1238,10 @@ class ProtocolClient {
     } catch (e) {
       watch.stop();
       final text = responseAccumulator.text;
+      final timeout =
+          statusCode == 200 &&
+          e is GatewayReadTimeout &&
+          !(cancelToken?.isCancelled ?? false);
       _recorder?.updateResponse(
         requestId,
         text,
@@ -1253,8 +1258,8 @@ class ProtocolClient {
           statusCode: statusCode,
           contentType: contentType,
           elapsedMs: max(1, watch.elapsedMilliseconds),
-          errorCode: 'INVALID_RESPONSE',
-          detail: '流式响应异常',
+          errorCode: timeout ? 'TRANSIENT_UPSTREAM' : 'INVALID_RESPONSE',
+          detail: timeout ? 'upstream_read_timeout' : '流式响应异常',
         ),
       );
     }

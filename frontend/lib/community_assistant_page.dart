@@ -14,6 +14,8 @@ import 'community_assistant_form_page.dart';
 import 'community_memory_page.dart';
 import 'community_assistant_settings.dart';
 import 'community_world_page.dart';
+import 'community_service_page.dart';
+import 'community_services.dart';
 
 /// 社区版助手页：沿用正式版列表的视觉结构，只保留本地助手和 API 对话入口。
 class CommunityAssistantListPage extends StatefulWidget {
@@ -103,8 +105,10 @@ class _CommunityAssistantListPageState
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Wrap(
+        child: ListView(
+          shrinkWrap: true,
           children: [
             ListTile(
               leading: const Icon(Icons.tune),
@@ -127,6 +131,11 @@ class _CommunityAssistantListPageState
               onTap: () => Navigator.pop(context, 'memory'),
             ),
             ListTile(
+              leading: const Icon(Icons.graphic_eq),
+              title: const Text('语音、生图与工具'),
+              onTap: () => Navigator.pop(context, 'services'),
+            ),
+            ListTile(
               leading: const Icon(Icons.edit_outlined),
               title: const Text('编辑助手'),
               onTap: () => Navigator.pop(context, 'edit'),
@@ -141,6 +150,10 @@ class _CommunityAssistantListPageState
       ),
     );
     if (!mounted || action == null) return;
+    if (action == 'services') {
+      await openAssistantServices(context, assistant);
+      return;
+    }
     if (action == 'world') {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
@@ -197,6 +210,11 @@ class _CommunityAssistantListPageState
       if (confirmed != true || !mounted) return;
       try {
         await OpenCoreBinding.instance.assistants.deleteAssistant(assistant.id);
+        try {
+          await CommunityServices(assistant.id).clear();
+        } catch (_) {
+          if (mounted) _toast('助手已删除，清理本机服务配置失败');
+        }
         await _loadAssistants();
         _toast('助手已删除');
       } catch (_) {

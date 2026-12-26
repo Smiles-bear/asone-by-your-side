@@ -7,8 +7,7 @@ import 'package:flutter/material.dart';
 
 /// 社区版助手的公开配置页。
 ///
-/// 只编辑聊天链路需要的名称和模型服务；正式版的记忆、语音、工具等
-/// 私有能力不会在社区版里生成入口。
+/// 创建后可在助手菜单按需配置其他服务。
 class CommunityAssistantFormPage extends StatefulWidget {
   const CommunityAssistantFormPage({super.key, this.assistant});
 
@@ -222,7 +221,7 @@ class _CommunityAssistantFormPageState
                   ],
                   const SizedBox(height: 20),
                   const Text(
-                    '社区版开放本地助手、API 聊天、记忆和基础对话管理；语音、工具等能力暂未开放。',
+                    '保存后可在助手菜单管理记忆、语音、生图和工具。',
                     style: TextStyle(height: 1.5),
                   ),
                 ],

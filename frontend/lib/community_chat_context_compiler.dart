@@ -10,12 +10,13 @@ import 'local_core/world/world_context_builder.dart';
 /// 社区版共享聊天引擎的最小上下文实现。
 ///
 /// 冻结当前对话绑定的模型服务、文本历史与本助手的相关本地记忆。
-/// 关系状态、设备、活动或工具上下文仍由私有版独立挂载。
+/// 工具只在用户主动发起的单聊轮次中按助手授权，不在群聊启用。
 class CommunityChatContextCompiler implements ChatContextCompiler {
   CommunityChatContextCompiler({
     required CoreRepository repository,
     MemoryStore? memories,
     WorldEntryStore? worlds,
+    this.enableTools = false,
   }) : _repository = repository,
        _memories = memories,
        _worlds = worlds;
@@ -23,6 +24,7 @@ class CommunityChatContextCompiler implements ChatContextCompiler {
   final CoreRepository _repository;
   final MemoryStore? _memories;
   final WorldEntryStore? _worlds;
+  final bool enableTools;
 
   Future<String> primaryConversationId(String assistantId) async =>
       (await _repository.getOrCreatePrimaryConversation(assistantId)).id;
@@ -119,7 +121,7 @@ class CommunityChatContextCompiler implements ChatContextCompiler {
         'current_message_id': currentMessageId,
         'max_output_tokens': 2048,
         'timestamps_enabled': 1,
-        'tools_enabled': false,
+        'tools_enabled': enableTools && includeAssistantSettings,
         'context_window': 100000,
         // The shared window planner rebuilds supplemental parts from this DTO;
         // passing only all_system_parts would silently discard retrieved memory.

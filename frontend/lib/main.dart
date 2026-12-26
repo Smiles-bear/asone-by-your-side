@@ -13,6 +13,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'community_conversation_routes.dart';
 import 'community_assistant_page.dart';
 import 'demo_profile_page.dart';
+import 'community_service_page.dart';
 import 'public_core.dart';
 
 /// 社区版入口（阶段 C 快照中将成为公共仓库的 main.dart）。
@@ -106,7 +107,9 @@ class _PreviewShellState extends State<PreviewShell> {
         children: const [
           ConversationListPage(),
           CommunityAssistantListPage(),
-          FeaturePage(routes: FeaturePageRoutes()),
+          FeaturePage(
+            routes: FeaturePageRoutes(moreTools: communityServiceBuilder),
+          ),
           DemoProfilePage(),
         ],
       ),
