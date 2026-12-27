@@ -15,7 +15,6 @@ import 'community_memory_page.dart';
 import 'community_assistant_settings.dart';
 import 'community_world_page.dart';
 import 'community_service_page.dart';
-import 'community_services.dart';
 
 /// 社区版助手页：沿用正式版列表的视觉结构，只保留本地助手和 API 对话入口。
 class CommunityAssistantListPage extends StatefulWidget {
@@ -210,11 +209,6 @@ class _CommunityAssistantListPageState
       if (confirmed != true || !mounted) return;
       try {
         await OpenCoreBinding.instance.assistants.deleteAssistant(assistant.id);
-        try {
-          await CommunityServices(assistant.id).clear();
-        } catch (_) {
-          if (mounted) _toast('助手已删除，清理本机服务配置失败');
-        }
         await _loadAssistants();
         _toast('助手已删除');
       } catch (_) {

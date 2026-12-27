@@ -19,6 +19,7 @@ import 'community_world_service.dart';
 import 'local_core/world/world_entry_store.dart';
 import 'community_chat_context_compiler.dart';
 import 'community_tools.dart';
+import 'community_services.dart';
 import 'community_group_context_builder.dart';
 import 'community_group_round_engine.dart';
 import 'community_group_service.dart';
@@ -35,7 +36,10 @@ class PublicCore implements OpenCore {
   PublicCore({CoreDatabase? database, DemoCore? fallback, Dio? chatDio})
     : database = database ?? CoreDatabase.instance,
       compatibilityFallback = fallback {
-    repository = CoreRepository(coreDatabase: this.database);
+    repository = CoreRepository(
+      coreDatabase: this.database,
+      assistantDeletedHook: (id) => CommunityServices(id).clear(),
+    );
     memories = MemoryStore(coreDatabase: this.database);
     memory = CommunityMemoryService(repository: repository, store: memories);
     worlds = WorldEntryStore(coreDatabase: this.database);

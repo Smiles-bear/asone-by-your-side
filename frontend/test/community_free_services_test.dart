@@ -20,6 +20,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _key = 'test-service-token';
 ServiceProfile _profile(
@@ -104,6 +105,21 @@ List<int> _stream(Map<String, dynamic> delta, String finish) => utf8.encode(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('助手从任一入口删除后，统一清理独立服务配置与授权', () async {
+    SharedPreferences.setMockInitialValues({});
+    final f = await _setup();
+    final services = CommunityServices(f.assistant.id);
+    await services.save(_profile(ServiceKind.speech));
+    await services.save(_profile(ServiceKind.image));
+    await services.enableBasic(true);
+    await f.core.assistants.deleteAssistant(f.assistant.id);
+    expect(await f.core.assistants.getAssistant(f.assistant.id), isNull);
+    for (final kind in ServiceKind.values) {
+      expect(await services.read(kind), isNull);
+    }
+    expect(await services.basicTools, isFalse);
+  });
 
   const gateway =
       '{"detail":{"error":{"code":"upstream_error",'
