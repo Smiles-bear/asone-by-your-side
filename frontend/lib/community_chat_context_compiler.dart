@@ -1,3 +1,4 @@
+import 'local_core/continuous_message_constants.dart';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'local_core/assistant_execution_context.dart';
 import 'local_core/chat/chat_engine_strategies.dart';
@@ -75,6 +76,27 @@ class CommunityChatContextCompiler implements ChatContextCompiler {
             'id': message.id,
             'role': message.role,
             'content': message.content,
+            if (message.role == 'user' &&
+                message.attachments.isNotEmpty &&
+                !message.content.startsWith('[对话生图] ')) ...{
+              'link_context': message.attachments
+                  .where((a) => a.isLink && a.isAvailable)
+                  .map((a) => a.sourceUrl!)
+                  .join('\n'),
+              'attachment_refs': [
+                for (final a in message.attachments)
+                  if (!a.isLink &&
+                      !(a.mimeType?.startsWith('audio/') ?? false) &&
+                      a.isAvailable &&
+                      message.id == currentMessageId)
+                    {
+                      'attachment_id': a.id,
+                      'name': a.name,
+                      'mime_type': a.mimeType,
+                      'byte_size': a.byteSize,
+                    },
+              ],
+            },
             'answer_status': message.answerStatus,
             'created_at': message.createdAt?.toUtc().toIso8601String(),
           },
@@ -119,14 +141,17 @@ class CommunityChatContextCompiler implements ChatContextCompiler {
       context: <String, Object?>{
         'assistantId': assistantId,
         'current_message_id': currentMessageId,
-        'max_output_tokens': 2048,
-        'timestamps_enabled': 1,
+        'max_output_tokens': assistant.maxOutputTokens,
+        'timestamps_enabled': assistant.timestampsEnabled,
+        'reply_mode': assistant.replyMode,
         'tools_enabled': enableTools && includeAssistantSettings,
-        'context_window': 100000,
+        'context_window': assistant.contextWindow,
         // The shared window planner rebuilds supplemental parts from this DTO;
         // passing only all_system_parts would silently discard retrieved memory.
         'retrieval_context': retrievalContext.toJsonString(),
         'all_system_parts': <Map<String, String>>[
+          if (assistant.replyMode == kReplyModeContinuous)
+            {'kind': 'reply_mode_instruction', 'content': kContinuousPrompt},
           ...worldParts,
           if (includeAssistantSettings) ...[
             if (assistant.systemPrompt.trim().isNotEmpty)

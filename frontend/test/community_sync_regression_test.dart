@@ -542,12 +542,12 @@ void main() {
     );
     expect(await _send(fixture.core, fixture.conversationId), isNull);
     expect(fixture.adapter.requests, hasLength(2));
-    expect(fixture.adapter.requests.first['max_tokens'], 2048);
+    expect(fixture.adapter.requests.first['max_tokens'], 8192);
     expect(fixture.adapter.requests.last.containsKey('max_tokens'), isFalse);
-    expect(fixture.adapter.requests.last['max_completion_tokens'], 2048);
+    expect(fixture.adapter.requests.last['max_completion_tokens'], 8192);
     expect(await _send(fixture.core, fixture.conversationId), isNull);
     expect(fixture.adapter.requests, hasLength(3));
-    expect(fixture.adapter.requests.last['max_completion_tokens'], 2048);
+    expect(fixture.adapter.requests.last['max_completion_tokens'], 8192);
   });
 
   test('网关用503返回余额异常时不自动重试，保留账户提示', () async {

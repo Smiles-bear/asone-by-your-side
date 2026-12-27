@@ -29,6 +29,25 @@ class AvatarStorageService {
     return (await source.copy(target.path)).path;
   }
 
+  static Future<void> removeAssistantAvatar(String path) async {
+    if (path.isEmpty) return;
+    try {
+      final support = await getApplicationSupportDirectory();
+      final file = File(path);
+      final directory = Directory('${support.path}/avatars/assistants');
+      if (file.parent.absolute.path != directory.absolute.path ||
+          !RegExp(r'^\d+\.png$').hasMatch(file.uri.pathSegments.last)) {
+        return;
+      }
+      if (await FileSystemEntity.type(path, followLinks: false) ==
+          FileSystemEntityType.file) {
+        await file.delete();
+      }
+    } on Object {
+      // 清理缓存失败时保留已保存的助手资料。
+    }
+  }
+
   static String _safeExtension(String path) {
     final name = path.split(RegExp(r'[/\\]')).last;
     final dot = name.lastIndexOf('.');

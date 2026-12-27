@@ -1,3 +1,4 @@
+import 'local_core/continuous_message_constants.dart';
 import 'local_core/group_chat/group_context_window_planner.dart';
 import 'local_core/group_chat/group_message_repository.dart';
 import 'local_core/group_chat/group_models.dart';
@@ -43,12 +44,14 @@ class CommunityGroupContextBuilder {
     );
     final groupMessages = history
         .where((message) => message.visible || message.contextVisible)
-        .map(_asContextMessage)
+        .map((m) => _asContextMessage(m, request.triggerMessage?.messageId))
         .toList(growable: false);
     final plan = _planner.plan(
-      contextWindow: 100000,
-      maxOutputTokens: 2048,
+      contextWindow: turn.context['context_window'] as int,
+      maxOutputTokens: turn.context['max_output_tokens'] as int,
       systemParts: [
+        if (turn.context['reply_mode'] == 'continuous')
+          {'kind': 'reply_mode_instruction', 'content': kContinuousPrompt},
         {
           'kind': 'group',
           'content':
@@ -71,9 +74,10 @@ class CommunityGroupContextBuilder {
         'assistantId': request.step.assistantId,
         'task_type': 'group_chat',
         'max_output_tokens': plan.maxOutputTokens,
-        'timestamps_enabled': 1,
+        'timestamps_enabled': turn.context['timestamps_enabled'],
+        'reply_mode': turn.context['reply_mode'],
         'tools_enabled': false,
-        'context_window': 100000,
+        'context_window': turn.context['context_window'],
         'retrieval_context': '{}',
         'all_system_parts': plan.systemParts,
         'all_recent_messages': plan.messages,
@@ -81,7 +85,30 @@ class CommunityGroupContextBuilder {
     );
   }
 
-  Map<String, Object?> _asContextMessage(GroupMessage message) => {
+  Map<String, Object?> _asContextMessage(
+    GroupMessage message,
+    String? triggerId,
+  ) => {
+    'id': message.messageId,
+    if (message.speakerType == 'user' && message.attachments.isNotEmpty) ...{
+      'link_context': message.attachments
+          .where((a) => a.isLink && a.isAvailable)
+          .map((a) => a.sourceUrl)
+          .join('\n'),
+      if (message.messageId == triggerId)
+        'attachment_refs': [
+          for (final a in message.attachments)
+            if (!a.isLink &&
+                a.isAvailable &&
+                !(a.mimeType?.startsWith('audio/') ?? false))
+              {
+                'attachment_id': a.id,
+                'name': a.name,
+                'mime_type': a.mimeType,
+                'byte_size': a.byteSize,
+              },
+        ],
+    },
     'message_id': message.messageId,
     'turn_id': message.rootTriggerMessageId ?? message.messageId,
     'role': message.speakerType == 'user' ? 'user' : 'assistant',

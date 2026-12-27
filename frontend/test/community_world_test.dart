@@ -238,6 +238,65 @@ void main() {
     expect(request.toString(), isNot(contains('只在相关时发出的港口资料')));
   });
 
+  test('世界整理按段保存，重新打开后只请求剩余内容，确认时清空进度', () async {
+    final f = await fixture();
+    final source = '${'甲' * (CommunityWorldService.chunkSize - 1)}😀尾段';
+    final parts = CommunityWorldService.chunks(source);
+    expect(parts.join(), source);
+    expect(parts.last, '😀尾段');
+    String response(String title) => jsonEncode({
+      'entries': [
+        {
+          'category': '地点',
+          'title': title,
+          'content': '城市',
+          'usage_mode': 'relevant',
+          'keywords': ['城市'],
+        },
+      ],
+    });
+    await f.core.worlds.checkpoint(f.assistant.id, source, [response('首段')]);
+    await f.db.close();
+    int calls = 0;
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (o, h) {
+            calls++;
+            expect(o.data.toString(), contains('😀尾段'));
+            expect(o.data.toString(), isNot(contains('甲甲甲')));
+            h.resolve(
+              Response(
+                requestOptions: o,
+                statusCode: 200,
+                data: {
+                  'choices': [
+                    {
+                      'message': {'content': response('尾段')},
+                      'finish_reason': 'stop',
+                    },
+                  ],
+                },
+              ),
+            );
+          },
+        ),
+      );
+    addTearDown(() => dio.close(force: true));
+    final service = CommunityWorldService(
+      repository: f.core.repository,
+      store: f.core.worlds,
+      client: ProtocolClient(dio: dio),
+    );
+    final proposal = await service.prepare(f.assistant.id, source);
+    expect(calls, 1);
+    expect(proposal.entries.map((e) => e.title), ['首段', '尾段']);
+    expect(await f.core.worlds.sourceMaterials(f.assistant.id), isEmpty);
+    await service.confirm(proposal);
+    expect(await f.core.worlds.pending(f.assistant.id), isNull);
+    expect(await f.core.worlds.sourceMaterials(f.assistant.id), [source]);
+  });
+
   test('整理使用正式提示与结构契约，确认前无写入、确认后保留原文且不覆盖手改条目', () async {
     final f = await fixture();
     await f.core.worlds.save(

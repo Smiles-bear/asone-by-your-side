@@ -191,14 +191,24 @@ class GroupBranchCascadeService {
         whereArgs: [messageId],
         limit: 1,
       );
-      if (targets.isEmpty ||
-          targets.single['root_trigger_message_id'] == null) {
+      if (targets.isEmpty) {
         throw StateError('可重新回答的群消息不存在');
       }
       final target = targets.single;
       final roomId = target['room_id']! as String;
-      final rootId = target['root_trigger_message_id']! as String;
+      final rootId = target['root_trigger_message_id'] as String?;
       await _ensureRoomIdle(txn, roomId);
+      if (rootId == null) {
+        // 点击成员头像发起的独立发言没有用户触发消息，仅重新生成该回答。
+        round = await _rounds.createRound(
+          roomId: roomId,
+          requestType: 'manual_mention',
+          participantOrder: [target['speaker_assistant_id']! as String],
+          logicalMessageIds: [messageId],
+          transaction: txn,
+        );
+        return;
+      }
       final branch = await _branchMessages(
         txn,
         roomId: roomId,
@@ -272,7 +282,6 @@ class GroupBranchCascadeService {
       final message = messageRows.single;
       final roomId = message['room_id']! as String;
       final rootId = message['root_trigger_message_id'] as String?;
-      if (rootId == null) throw StateError('该回答没有可级联的原消息');
       await _ensureRoomIdle(txn, roomId);
       final versions = await txn.query(
         'group_answer_versions',
@@ -321,7 +330,12 @@ class GroupBranchCascadeService {
         where: 'message_id = ?',
         whereArgs: [messageId],
       );
-      if (downstream.isNotEmpty) {
+      await txn.delete(
+        'group_message_segments',
+        where: 'message_id = ?',
+        whereArgs: [messageId],
+      );
+      if (downstream.isNotEmpty && rootId != null) {
         final parentId = await _deactivateCurrentBranch(
           txn,
           rootMessageId: rootId,

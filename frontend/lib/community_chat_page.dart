@@ -18,6 +18,9 @@ import 'widgets/asone_dialog.dart';
 import 'widgets/asone_feedback.dart';
 import 'widgets/asone_icons.dart';
 
+import 'local_core/message_version_service.dart';
+import 'community_attachments.dart';
+import 'community_conversation_settings.dart';
 import 'community_chat_search_page.dart';
 import 'community_memory_page.dart';
 import 'community_assistant_settings.dart';
@@ -64,6 +67,39 @@ class _CommunityChatPageState extends State<CommunityChatPage>
   final _attachmentMenuKey = GlobalKey();
   final _chatMoreMenuKey = GlobalKey();
   List<MessageContract> _messages = const [];
+  Map<String, List<String>> _segments = {};
+  String _speechMode = 'text';
+  bool _autoPlay = false;
+
+  Future<void> _readSpeech(String id) async {
+    final p = CommunityServices(id);
+    try {
+      final mode = await p.speechMode;
+      _speechMode = mode != 'text' && await p.read(ServiceKind.speech) != null
+          ? mode
+          : 'text';
+      _autoPlay = _speechMode != 'text' && await p.autoPlay;
+    } catch (_) {
+      _speechMode = 'text';
+      _autoPlay = false;
+    }
+  }
+
+  Future<Map<String, List<String>>> _parts(String conversation) async {
+    final core = OpenCoreBinding.instance;
+    if (core is! PublicCore) return {};
+    final db = await core.database.open();
+    final rows = await db.rawQuery(
+      'SELECT s.message_id,s.content FROM message_segments s JOIN messages m ON s.message_id=m.id WHERE m.conversation_id=? AND m.is_deleted=0 ORDER BY s.segment_index',
+      [conversation],
+    );
+    final parts = <String, List<String>>{};
+    for (final row in rows) {
+      (parts[row['message_id'] as String] ??= []).add(row['content'] as String);
+    }
+    return parts;
+  }
+
   ModelService? _service;
   Assistant? _assistant;
   Conversation? _conversation;
@@ -73,6 +109,8 @@ class _CommunityChatPageState extends State<CommunityChatPage>
   bool _sending = false;
   int? _expandedMessageIndex;
   CancelToken? _cancelToken;
+  final _attachments = <PendingChatAttachment>[];
+  bool _shortcuts = false;
   Timer? _draftTimer;
   bool _draftLoaded = false;
 
@@ -114,8 +152,10 @@ class _CommunityChatPageState extends State<CommunityChatPage>
       final conversation = widget.initialConversation;
       Assistant? assistant = widget.initialAssistant;
       final assistantId = conversation?.assistantId;
-      if (assistant == null && assistantId != null && assistantId.isNotEmpty) {
-        assistant = await core.assistants.getAssistant(assistantId);
+      if (assistantId != null && assistantId.isNotEmpty) {
+        assistant =
+            await core.assistants.getAssistant(assistantId) ?? assistant;
+        await _readSpeech(assistantId);
       }
       ModelService? service;
       if (assistant != null) {
@@ -129,6 +169,7 @@ class _CommunityChatPageState extends State<CommunityChatPage>
       var draft = '';
       if (conversation != null) {
         messages = await core.messages.getMessages(conversation.id);
+        _segments = await _parts(conversation.id);
         draft = await core.conversations.getConversationDraft(conversation.id);
         await core.conversations.markConversationRead(conversation.id);
       }
@@ -201,6 +242,7 @@ class _CommunityChatPageState extends State<CommunityChatPage>
       final messages = await OpenCoreBinding.instance.messages.getMessages(
         conversation.id,
       );
+      _segments = await _parts(conversation.id);
       if (!mounted) return;
       setState(() => _messages = messages);
     } catch (_) {
@@ -215,60 +257,81 @@ class _CommunityChatPageState extends State<CommunityChatPage>
     await _load();
   }
 
-  Future<void> _showChatMenu() async {
+  Future<void> _showChatMenu([String? shortcut]) async {
     _collapseMessageActions();
-    final selected = await showAnchoredPopupMenu<String>(
-      context: context,
-      anchorKey: _chatMoreMenuKey,
-      rowHeight: 48,
-      entries: const [
-        AnchoredPopupMenuEntry(
-          value: 'world',
-          label: '世界设定',
-          icon: AsOneIconName.document,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'settings',
-          label: '系统设定',
-          icon: AsOneIconName.settings,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'profile',
-          label: '用户资料',
-          icon: AsOneIconName.document,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'services',
-          label: '语音、生图与工具',
-          icon: AsOneIconName.voice,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'memory',
-          label: '记忆',
-          icon: AsOneIconName.document,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'search',
-          label: '搜索聊天记录',
-          icon: AsOneIconName.search,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'model',
-          label: '模型服务',
-          icon: AsOneIconName.settings,
-        ),
-        AnchoredPopupMenuEntry(
-          value: 'group',
-          label: 'API 群聊',
-          icon: AsOneIconName.users,
-        ),
-      ],
-    );
+    final selected =
+        shortcut ??
+        await showAnchoredPopupMenu<String>(
+          context: context,
+          anchorKey: _chatMoreMenuKey,
+          rowHeight: 48,
+          entries: const [
+            AnchoredPopupMenuEntry(
+              value: 'chatSettings',
+              label: '对话设置',
+              icon: AsOneIconName.settings,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'world',
+              label: '世界设定',
+              icon: AsOneIconName.document,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'settings',
+              label: '系统设定',
+              icon: AsOneIconName.settings,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'profile',
+              label: '用户资料',
+              icon: AsOneIconName.document,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'services',
+              label: '语音、生图与工具',
+              icon: AsOneIconName.voice,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'memory',
+              label: '记忆',
+              icon: AsOneIconName.document,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'search',
+              label: '搜索聊天记录',
+              icon: AsOneIconName.search,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'model',
+              label: '模型服务',
+              icon: AsOneIconName.settings,
+            ),
+            AnchoredPopupMenuEntry(
+              value: 'group',
+              label: '群聊',
+              icon: AsOneIconName.users,
+            ),
+          ],
+        );
     if (!mounted) return;
     switch (selected) {
+      case 'chatSettings':
+        final current = _assistant;
+        if (current == null) return;
+        final result = await Navigator.of(context).push<Assistant>(
+          MaterialPageRoute(
+            builder: (_) => CommunityConversationSettings(assistant: current),
+          ),
+        );
+        if (mounted && result != null) {
+          await _readSpeech(result.id);
+          if (mounted) setState(() => _assistant = result);
+        }
       case 'services':
         if (_assistant case final assistant?) {
           await openAssistantServices(context, assistant);
+          await _readSpeech(assistant.id);
+          if (mounted) setState(() {});
         }
       case 'world':
         final assistant = _assistant;
@@ -323,49 +386,59 @@ class _CommunityChatPageState extends State<CommunityChatPage>
     }
   }
 
-  Future<void> _showAttachmentMenu() async {
+  void _showAttachmentMenu() {
     if (_sending || _activity != null) return;
-    final selected = await showAnchoredPopupMenu<String>(
-      context: context,
-      anchorKey: _attachmentMenuKey,
-      direction: AnchoredPopupDirection.above,
-      rowHeight: 40,
-      showDividers: true,
-      entries: const [
-        AnchoredPopupMenuEntry(
-          value: 'generate',
-          label: '对话生图',
-          icon: AsOneIconName.image,
-        ),
-        AnchoredPopupMenuEntry(
-          value: '相机',
-          label: '相机',
-          icon: AsOneIconName.camera,
-        ),
-        AnchoredPopupMenuEntry(
-          value: '链接',
-          label: '链接',
-          icon: AsOneIconName.link,
-        ),
-        AnchoredPopupMenuEntry(
-          value: '文件',
-          label: '文件',
-          icon: AsOneIconName.document,
-        ),
-        AnchoredPopupMenuEntry(
-          value: '图片',
-          label: '图片',
-          icon: AsOneIconName.image,
-        ),
-      ],
-    );
-    if (selected == null || !mounted) return;
-    if (selected == 'generate') return _generateImage();
-    _toast('$selected 暂未开放，敬请期待');
+    FocusScope.of(context).unfocus();
+    setState(() => _shortcuts = !_shortcuts);
   }
 
-  Future<void> _send({String? transcript}) async {
-    final text = (transcript ?? _composer.text).trim();
+  Future<void> _shortcut(ChatShortcut action) async {
+    setState(() => _shortcuts = false);
+    if (_sending || _activity != null) return;
+    switch (action) {
+      case ChatShortcut.imageGeneration:
+        return _generateImage();
+      case ChatShortcut.conversationSettings:
+        return _showChatMenu('chatSettings');
+      case ChatShortcut.systemPrompt:
+        return _showChatMenu('settings');
+      case ChatShortcut.userProfile:
+        return _showChatMenu('profile');
+      case ChatShortcut.world:
+        return _showChatMenu('world');
+      case ChatShortcut.tools:
+        return _showChatMenu('services');
+      case ChatShortcut.memory:
+        return _showChatMenu('memory');
+      case ChatShortcut.pasteText:
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        if (mounted && data?.text != null) _composer.text += data!.text!;
+        return;
+      case ChatShortcut.settings:
+        return;
+      default:
+        try {
+          final added = await pickChatAttachments(context, action);
+          await checkPendingFiles([..._attachments, ...added]);
+          if (mounted && !_sending) setState(() => _attachments.addAll(added));
+        } catch (e) {
+          if (mounted) {
+            _toast(e is FormatException ? e.message : '读取附件失败，请重新选择');
+          }
+        }
+    }
+  }
+
+  Future<void> _send({
+    String? transcript,
+    MessageContract? retry,
+    String? sourceId,
+  }) async {
+    final picked = transcript == null && retry == null
+        ? List.of(_attachments)
+        : <PendingChatAttachment>[];
+    final draft = (transcript ?? _composer.text).trim();
+    final text = draft.isEmpty && picked.isNotEmpty ? '请查看附件。' : draft;
     final conversation = _conversation;
     final core = OpenCoreBinding.instance;
     if (text.isEmpty || _sending || _activity != null) return;
@@ -376,7 +449,8 @@ class _CommunityChatPageState extends State<CommunityChatPage>
     _draftTimer?.cancel();
     final cancel = _cancelToken = CancelToken();
     setState(() {
-      if (transcript == null) _composer.clear();
+      _shortcuts = false;
+      if (transcript == null && picked.isEmpty) _composer.clear();
       _streamedReply = '';
       _error = null;
       _sending = true;
@@ -385,6 +459,7 @@ class _CommunityChatPageState extends State<CommunityChatPage>
     unawaited(_persistDraft());
     _scrollToBottom();
 
+    String? speak;
     try {
       String? failure;
       final assistant = _assistant;
@@ -397,12 +472,42 @@ class _CommunityChatPageState extends State<CommunityChatPage>
                 conversationId: conversation.id,
                 cancel: cancel,
                 approve: _approveTool,
+                searchGroups: (query) =>
+                    core.groupChat.searchVisible(assistant.id, query),
+                speak: (profile, text) async {
+                  final data = await _media.speech(profile, text, cancel);
+                  if (mounted && !cancel.isCancelled) await _voice.play(data);
+                },
               ),
+            );
+      if (picked.isNotEmpty) {
+        sourceId = await persistUserAttachments(
+          core,
+          conversation.id,
+          text,
+          picked,
+        );
+        if (!mounted) return;
+        setState(() => _attachments.clear());
+        if (_composer.text.trim() == draft) _composer.clear();
+        await _persistDraft();
+      }
+      final version = retry == null
+          ? null
+          : await MessageVersionService(
+              coreDatabase: core.database,
+            ).startStreamingAnswer(
+              messageId: retry.id,
+              modelServiceId: _service!.id,
+              modelName: _service!.model,
             );
       await chat.send(
         conversationId: conversation.id,
         content: text,
-        userAlreadyPersisted: false,
+        userAlreadyPersisted: sourceId != null,
+        cutoffMessageId: sourceId,
+        assistantMessageId: retry?.id,
+        answerVersionId: version?.answerVersionId,
         cancelToken: _cancelToken,
         onToolUse: (name) => _showActivity('正在调用工具 · $name'),
         onDelta: (delta) {
@@ -414,7 +519,17 @@ class _CommunityChatPageState extends State<CommunityChatPage>
         onDone: ({String? error}) => failure = error,
       );
       final messages = await core.messages.getMessages(conversation.id);
+      _segments = await _parts(conversation.id);
       if (!mounted) return;
+      final reply = messages.lastOrNull;
+      if (failure == null &&
+          !cancel.isCancelled &&
+          _autoPlay &&
+          (_speechMode != 'auto' || transcript != null) &&
+          reply?.role == MessageRole.assistant &&
+          reply?.answerStatus == MessageAnswerStatus.completed) {
+        speak = reply?.content;
+      }
       setState(() {
         _messages = messages;
         _streamedReply = '';
@@ -431,6 +546,12 @@ class _CommunityChatPageState extends State<CommunityChatPage>
           _activity = null;
         });
       }
+    }
+    if (mounted &&
+        speak != null &&
+        speak.trim().isNotEmpty &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      await _speak(speak);
     }
   }
 
@@ -459,13 +580,19 @@ class _CommunityChatPageState extends State<CommunityChatPage>
   }
 
   List<String> _actionsFor(MessageContract message) => [
+    if (message.content.startsWith('[对话生图] ') &&
+        message.attachments.firstOrNull?.mimeType?.startsWith('image/') ==
+            true) ...[
+      'imageRetry',
+      'imageEdit',
+    ],
     'copy',
     'quote',
     if (message.role == MessageRole.user) 'edit',
     if (message.role == MessageRole.assistant &&
         message.content.trim().isNotEmpty)
       'speak',
-    if (message.role == MessageRole.assistant) 'regenerate',
+    if (message.role == MessageRole.assistant) ...['regenerate', 'versions'],
     'delete',
   ];
 
@@ -488,21 +615,27 @@ class _CommunityChatPageState extends State<CommunityChatPage>
   }
 
   String _actionLabel(String action) => switch (action) {
+    'imageRetry' => '重新生成图片',
+    'imageEdit' => '修改图片',
     'copy' => '复制',
     'speak' => '朗读',
     'quote' => '引用',
     'edit' => '编辑',
     'regenerate' => '重新生成',
+    'versions' => '切换回答版本',
     'delete' => '删除',
     _ => action,
   };
 
   AsOneIconName _actionIcon(String action) => switch (action) {
+    'imageRetry' => AsOneIconName.refresh,
+    'imageEdit' => AsOneIconName.image,
     'copy' => AsOneIconName.copy,
     'speak' => AsOneIconName.voice,
     'quote' => AsOneIconName.message,
     'edit' => AsOneIconName.edit,
     'regenerate' => AsOneIconName.refresh,
+    'versions' => AsOneIconName.swap,
     'delete' => AsOneIconName.delete,
     _ => AsOneIconName.info,
   };
@@ -512,6 +645,9 @@ class _CommunityChatPageState extends State<CommunityChatPage>
     String action,
   ) async {
     switch (action) {
+      case 'imageRetry':
+      case 'imageEdit':
+        await _generateImage(original: message, edit: action == 'imageEdit');
       case 'speak':
         await _speak(message.content);
       case 'copy':
@@ -527,7 +663,62 @@ class _CommunityChatPageState extends State<CommunityChatPage>
       case 'edit':
         await _editMessage(message);
       case 'regenerate':
-        _toast('重新生成暂未开放，敬请期待');
+        if (_sending || _activity != null) return;
+        final index = _messages.indexWhere((m) => m.id == message.id);
+        if (index < 1) return _toast('未找到原消息');
+        final source = _messages
+            .take(index)
+            .where((m) => m.role == MessageRole.user)
+            .lastOrNull;
+        if (source == null || source.content.trim().isEmpty) {
+          return _toast('未找到原消息');
+        }
+        if (index != _messages.length - 1 &&
+            !await _confirm(
+              '重新生成这条回复？',
+              '后续对话会保留在当前版本中，切回时可查看。工具可能再次执行。',
+              '重新生成',
+            )) {
+          return;
+        }
+        if (mounted) {
+          await _send(
+            transcript: source.content,
+            retry: message,
+            sourceId: source.id,
+          );
+        }
+      case 'versions':
+        final core = OpenCoreBinding.instance;
+        if (core is! PublicCore || _sending || _activity != null) return;
+        try {
+          final versions = MessageVersionService(coreDatabase: core.database);
+          final answers = await versions.getAnswerVersions(message.id);
+          if (!mounted) return;
+          if (answers.length < 2) return _toast('当前仅有一个回答版本');
+          final choice = await AsOneBottomSheet.showActions<String>(
+            context,
+            title: '切换回答版本',
+            scrollable: true,
+            actions: [
+              for (final a in answers)
+                AsOneSheetAction(
+                  value: a.answerVersionId,
+                  icon: AsOneIconName.message,
+                  label:
+                      '版本 ${a.versionNumber} · ${a.content.characters.take(28)}',
+                ),
+            ],
+          );
+          if (choice == null || !mounted || _sending) return;
+          await versions.switchToAnswerVersion(
+            messageId: message.id,
+            answerVersionId: choice,
+          );
+          if (mounted) await _reloadMessages();
+        } catch (_) {
+          if (mounted) _toast('切换回答版本失败，请重试');
+        }
       case 'delete':
         await _deleteMessage(message);
     }
@@ -725,6 +916,13 @@ class _CommunityChatPageState extends State<CommunityChatPage>
                 child: const Text('停止'),
               ),
             ),
+          if (_attachments.isNotEmpty)
+            PendingChatAttachments(
+              attachments: _attachments,
+              onRemove: (item) {
+                if (!_sending) setState(() => _attachments.remove(item));
+              },
+            ),
           KeyedSubtree(
             key: const Key('community-chat-composer'),
             child: AsOneChatInputBar(
@@ -732,7 +930,11 @@ class _CommunityChatPageState extends State<CommunityChatPage>
               busy: _sending || _activity != null,
               voiceEnabled:
                   _assistant != null && hasService && conversation != null,
-              attachmentMenuOpen: false,
+              attachmentMenuOpen: _shortcuts,
+              hasPendingAttachments: _attachments.isNotEmpty,
+              onInputTap: () {
+                if (_shortcuts) setState(() => _shortcuts = false);
+              },
               onSend: _send,
               onStop: _stopSending,
               onAdd: _showAttachmentMenu,
@@ -744,6 +946,7 @@ class _CommunityChatPageState extends State<CommunityChatPage>
               addButtonKey: _attachmentMenuKey,
             ),
           ),
+          if (_shortcuts) ChatShortcuts(onAction: _shortcut),
         ],
       ),
     );
@@ -802,16 +1005,53 @@ class _CommunityChatPageState extends State<CommunityChatPage>
             final message = items[index];
             final streaming =
                 message.answerStatus == MessageAnswerStatus.streaming;
-            return _CommunityMessageBubble(
-              message: message,
-              assistant: _assistant,
-              actionsExpanded: !streaming && _expandedMessageIndex == index,
-              onTap: streaming ? null : () => _toggleMessageActions(index),
-              onLongPress: streaming ? null : () => _showMessageMenu(message),
-              actions: streaming ? const [] : _actionsFor(message),
-              actionLabel: _actionLabel,
-              actionIcon: _actionIcon,
-              onAction: (action) => _performMessageAction(message, action),
+            final split = _segments[message.id];
+            final chunks =
+                split != null &&
+                    split.length > 1 &&
+                    split.join().replaceAll(RegExp(r'\s'), '') ==
+                        message.content.replaceAll(RegExp(r'\s'), '')
+                ? split
+                : [message.content];
+            final spoken =
+                message.role == MessageRole.assistant &&
+                !streaming &&
+                message.answerStatus == MessageAnswerStatus.completed &&
+                (_speechMode == 'voice' ||
+                    _speechMode == 'voice_text' ||
+                    (_speechMode == 'auto' &&
+                        index > 0 &&
+                        items[index - 1].attachments.any(
+                          (a) => a.mimeType == 'audio/wav',
+                        )));
+            return Column(
+              children: [
+                for (int j = 0; j < chunks.length; j++)
+                  _CommunityMessageBubble(
+                    message: message,
+                    body: chunks[j],
+                    voiceOnly: spoken && _speechMode == 'voice',
+                    onSpeech: spoken ? () => _speak(chunks[j]) : null,
+                    playRecording: _replay,
+                    first: j == 0,
+                    assistant: _assistant,
+                    actionsExpanded:
+                        j == chunks.length - 1 &&
+                        !streaming &&
+                        _expandedMessageIndex == index,
+                    onTap: streaming
+                        ? null
+                        : () => _toggleMessageActions(index),
+                    onLongPress: streaming
+                        ? null
+                        : () => _showMessageMenu(message),
+                    actions: streaming ? const [] : _actionsFor(message),
+                    actionLabel: _actionLabel,
+                    actionIcon: _actionIcon,
+                    onAction: (action) =>
+                        _performMessageAction(message, action),
+                  ),
+              ],
             );
           },
         ),
@@ -822,6 +1062,11 @@ class _CommunityChatPageState extends State<CommunityChatPage>
 
 class _CommunityMessageBubble extends StatelessWidget {
   const _CommunityMessageBubble({
+    required this.body,
+    required this.voiceOnly,
+    required this.onSpeech,
+    required this.playRecording,
+    required this.first,
     required this.message,
     required this.assistant,
     required this.actionsExpanded,
@@ -834,6 +1079,10 @@ class _CommunityMessageBubble extends StatelessWidget {
   });
 
   final MessageContract message;
+  final String body;
+  final bool voiceOnly, first;
+  final VoidCallback? onSpeech;
+  final void Function(String) playRecording;
   final Assistant? assistant;
   final bool actionsExpanded;
   final VoidCallback? onTap;
@@ -850,9 +1099,15 @@ class _CommunityMessageBubble extends StatelessWidget {
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (message.attachments.isNotEmpty) ...[
+        if (first && message.attachments.isNotEmpty) ...[
           for (final attachment in message.attachments)
-            if (attachment.mimeType?.startsWith('image/') == true)
+            if (attachment.mimeType == 'audio/wav')
+              TextButton.icon(
+                onPressed: () => playRecording(attachment.id),
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: const Text('播放语音'),
+              )
+            else if (attachment.mimeType?.startsWith('image/') == true)
               _StoredImage(messageId: message.id, attachmentId: attachment.id)
             else
               Padding(
@@ -885,13 +1140,16 @@ class _CommunityMessageBubble extends StatelessWidget {
           ),
           const SizedBox(height: 5),
         ],
-        if (message.content.trim().isEmpty && message.streaming)
-          const _TypingIndicator()
-        else
-          _CommunityChatMessageContent(
-            content: message.content,
-            isUser: isUser,
+        if (onSpeech != null)
+          TextButton.icon(
+            onPressed: onSpeech,
+            icon: const Icon(Icons.volume_up_outlined),
+            label: const Text('播放语音'),
           ),
+        if (body.trim().isEmpty && message.streaming)
+          const _TypingIndicator()
+        else if (!voiceOnly)
+          _CommunityChatMessageContent(content: body, isUser: isUser),
         if (!isUser && message.answerStatus == MessageAnswerStatus.cancelled)
           const Padding(
             padding: EdgeInsets.only(top: 6),

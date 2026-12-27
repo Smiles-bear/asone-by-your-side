@@ -1,3 +1,8 @@
+import 'pages/avatar_crop_page.dart';
+import 'services/avatar_storage_service.dart';
+import 'widgets/asone_avatar.dart';
+import 'widgets/asone_bottom_sheet.dart';
+import 'community_attachments.dart';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'theme/asone_theme.dart';
 import 'widgets/asone_app_bar.dart';
@@ -70,6 +75,56 @@ class _CommunityAssistantFormPageState
     }
   }
 
+  late String _avatarValue = widget.assistant?.avatar ?? '';
+  Future<void> _chooseAvatar() async {
+    final choice = await AsOneBottomSheet.showActions<String>(
+      context,
+      title: '修改头像',
+      actions: [
+        const AsOneSheetAction(
+          value: 'gallery',
+          label: '从相册选择',
+          icon: AsOneIconName.image,
+        ),
+        const AsOneSheetAction(
+          value: 'camera',
+          label: '拍照',
+          icon: AsOneIconName.camera,
+        ),
+        if (_avatarValue.isNotEmpty)
+          const AsOneSheetAction(
+            value: 'reset',
+            label: '恢复默认头像',
+            icon: AsOneIconName.restore,
+          ),
+      ],
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'reset') {
+      setState(() => _avatarValue = '');
+      return;
+    }
+
+    try {
+      final images = await pickChatAttachments(
+        context,
+        choice == 'camera' ? ChatShortcut.camera : ChatShortcut.image,
+      );
+      if (!mounted || images.isEmpty) return;
+      await checkPendingFiles([images.first]);
+      if (!mounted) return;
+      final path = await Navigator.push<String>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AvatarCropPage(sourcePath: images.first.path!),
+        ),
+      );
+      if (mounted && path != null) setState(() => _avatarValue = path);
+    } catch (_) {
+      if (mounted) _toast('无法读取图片，请重新选择');
+    }
+  }
+
   Future<void> _save() async {
     if (_saving || !_formKey.currentState!.validate()) return;
     final name = _nameController.text.trim();
@@ -80,29 +135,45 @@ class _CommunityAssistantFormPageState
     }
     final service = _services.firstWhere((item) => item.id == serviceId);
     setState(() => _saving = true);
+    String? created;
     try {
+      final previous = widget.assistant?.avatar ?? '';
+      if (_avatarValue.isNotEmpty && _avatarValue != previous) {
+        created = await AvatarStorageService.importImage(
+          _avatarValue,
+          category: 'assistants',
+        );
+      }
+      final avatar = created ?? _avatarValue;
       final Assistant result;
       if (_editing) {
-        result = await OpenCoreBinding.instance.assistants.updateAssistant(
-          widget.assistant!.id,
-          {
-            'name': name,
-            'main_model': service.model,
-            'model_service_id': service.id,
-          },
-        );
+        result = await OpenCoreBinding.instance.assistants
+            .updateAssistant(widget.assistant!.id, {
+              'name': name,
+              'avatar': avatar,
+              'main_model': service.model,
+              'model_service_id': service.id,
+            });
       } else {
         result =
             (await OpenCoreBinding.instance.assistants
                     .createAssistantWithPrimaryConversation(
                       name: name,
+                      avatar: avatar,
                       primaryModelServiceId: service.id,
                     ))
                 .assistant;
       }
+      created = null;
+      if (previous != avatar) {
+        await AvatarStorageService.removeAssistantAvatar(previous);
+      }
       if (!mounted) return;
       Navigator.of(context).pop(CommunityAssistantFormResult.updated(result));
     } catch (_) {
+      if (created != null) {
+        await AvatarStorageService.removeAssistantAvatar(created);
+      }
       if (!mounted) return;
       setState(() => _saving = false);
       _toast('保存失败，请检查模型服务后重试');
@@ -178,6 +249,24 @@ class _CommunityAssistantFormPageState
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
                 children: [
+                  Center(
+                    child: InkWell(
+                      onTap: _saving ? null : _chooseAvatar,
+                      child: Column(
+                        children: [
+                          AsOneAvatar.assistant(
+                            imagePath: _avatarValue,
+                            name: _nameController.text,
+                            size: 80,
+                            borderRadius: 24,
+                          ),
+                          const SizedBox(height: 6),
+                          const Text('修改头像'),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
                   TextFormField(
                     controller: _nameController,
                     autofocus: !_editing,

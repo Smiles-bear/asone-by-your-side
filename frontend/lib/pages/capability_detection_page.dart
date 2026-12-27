@@ -9,6 +9,7 @@ import 'package:asone_contracts/asone_contracts.dart'
         OpenCoreBinding;
 import 'package:flutter/material.dart';
 import '../theme/asone_theme.dart';
+import '../services/capability_snapshot_receipt.dart';
 import '../widgets/asone_app_bar.dart';
 import '../widgets/asone_button.dart';
 import '../widgets/asone_icons.dart';
@@ -59,6 +60,44 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
   bool _finished = false;
   bool _saving = false;
   bool _leaving = false;
+  late String? _serviceId = widget.serviceId;
+  bool _saved = false;
+  String? _retrying;
+
+  Future<void> _retry(String capability) async {
+    final id = _serviceId;
+    if (id == null || _retrying != null || _leaving) return;
+    setState(() => _retrying = capability);
+    try {
+      final fresh = await _api.quickTestCapability(id, capability);
+      if (!mounted || _leaving) return;
+      final result = ModelCapabilityProbeResult(
+        capability: capability,
+        verdict: ModelCapabilityVerdict.values.byName(
+          fresh['verdict'] as String,
+        ),
+        detail: fresh['detail'] as String? ?? '',
+        elapsedMs: fresh['elapsed_ms'] as int? ?? 0,
+        requestWasSent: fresh['request_sent'] as bool?,
+        protocol: fresh['protocol'] as String? ?? '',
+      );
+      setState(
+        () => _results = [
+          for (final r in _results!)
+            if (r.capability == capability) result else r,
+        ],
+      );
+    } catch (_) {
+      if (mounted && !_leaving) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('重试未完成，请检查网络后重试。')));
+      }
+    } finally {
+      if (mounted && !_leaving) setState(() => _retrying = null);
+    }
+  }
+
   List<ModelCapabilityProbeResult>? _results;
   String? _error;
 
@@ -69,10 +108,11 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
   }
 
   Future<void> _start() async {
+    _saving = false;
     try {
       final session = await _api.createCapabilityDetectionSession(
-        serviceId: widget.serviceId,
-        configData: widget.configData,
+        serviceId: _serviceId,
+        configData: _serviceId == null ? widget.configData : null,
         discoveryCapabilities: widget.discoveryCapabilities,
       );
       if (!mounted || _leaving) {
@@ -95,16 +135,31 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
       if (results != null) {
         // 落库期间禁止取消，避免已经保存却向上一页报告取消。
         setState(() => _saving = true);
-        final saved = await _api.saveCapabilitySnapshot(
-          serviceId: widget.serviceId,
-          expectedConfigurationFingerprint: session.configurationFingerprint,
-          configData: widget.configData,
-          results: results,
-          resolvedProtocol: session.resolvedProtocol,
-        );
+        final api = _api;
+        bool saved;
+        if (api is CapabilitySnapshotReceipt) {
+          final id = await api.saveWithReceipt(
+            serviceId: _serviceId,
+            expectedConfigurationFingerprint: session.configurationFingerprint,
+            configData: _serviceId == null ? widget.configData : null,
+            results: results,
+            resolvedProtocol: session.resolvedProtocol,
+          );
+          saved = id != null;
+          if (saved) _serviceId = id;
+        } else {
+          saved = await api.saveCapabilitySnapshot(
+            serviceId: _serviceId,
+            expectedConfigurationFingerprint: session.configurationFingerprint,
+            configData: widget.configData,
+            results: results,
+            resolvedProtocol: session.resolvedProtocol,
+          );
+        }
         if (!mounted) return;
         _saving = false;
         if (saved) {
+          _saved = true;
           setState(() {
             _finished = true;
             _results = results;
@@ -116,7 +171,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
           });
         }
       } else if (session.isCancelledByUser) {
-        if (mounted) Navigator.pop(context, false);
+        if (mounted) Navigator.pop(context, _saved);
       } else {
         setState(() {
           _finished = true;
@@ -139,7 +194,7 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
     if (_saving || _leaving) return;
     _leaving = true;
     if (!_finished) _session?.cancel();
-    Navigator.pop(context, _results != null);
+    Navigator.pop(context, _saved);
   }
 
   @override
@@ -253,7 +308,32 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
         for (final capability in _order)
           if (byCap[capability] != null)
             _capabilityTile(capability, byCap[capability]!),
+        if (byCap['text_chat']?.verdict != ModelCapabilityVerdict.supported)
+          Text(
+            byCap['vision_input']?.verdict == ModelCapabilityVerdict.supported
+                ? '已检测到图片理解能力，文字聊天能力尚未确认。'
+                : '文字聊天能力尚未确认，请检查模型、密钥和接口协议后重测。',
+          ),
         const SizedBox(height: 24),
+        AsOneButton(
+          label: '重新检测',
+          icon: AsOneIconName.refresh,
+          tone: AsOneButtonTone.ghost,
+          expand: true,
+          onPressed: _retrying != null || _serviceId == null
+              ? null
+              : () {
+                  setState(() {
+                    _finished = false;
+                    _error = null;
+                    _completed = 0;
+                    _results = null;
+                    _currentLabel = '准备中';
+                  });
+                  unawaited(_start());
+                },
+        ),
+        const SizedBox(height: 12),
         AsOneButton(
           label: '完成',
           icon: AsOneIconName.check,
@@ -314,6 +394,17 @@ class _CapabilityDetectionPageState extends State<CapabilityDetectionPage> {
               color: supported ? AsOneTheme.accent : AsOneTheme.textSecondary,
             ),
           ),
+          if (_serviceId != null)
+            IconButton(
+              tooltip: '重测$label',
+              onPressed: _retrying != null ? null : () => _retry(capability),
+              icon: _retrying == capability
+                  ? const SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh, size: 18),
+            ),
         ],
       ),
     );

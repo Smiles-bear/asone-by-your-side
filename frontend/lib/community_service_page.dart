@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'services/model_endpoint.dart';
 import 'theme/asone_theme.dart';
@@ -6,8 +7,12 @@ import 'widgets/asone_feedback.dart';
 import 'widgets/asone_surface.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
+import 'community_recognition.dart';
+import 'community_voice.dart';
 
 import 'community_services.dart';
+import 'community_media.dart';
 import 'community_tools.dart';
 import 'mcp/mcp_client.dart';
 
@@ -76,7 +81,74 @@ class CommunityServicePage extends StatefulWidget {
 class _ServicesState extends State<CommunityServicePage> {
   late final store = CommunityServices(widget.assistant.id);
   final profiles = <ServiceKind, ServiceProfile?>{};
+  List<ServiceProfile> servers = [];
   bool basic = false;
+  bool _local = false;
+  CancelToken? _install;
+  double? _progress;
+  @override
+  void dispose() {
+    _install?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _toggleLocal(bool enabled) async {
+    if (_install != null) return;
+    try {
+      if (enabled && !await CommunityRecognition.ready()) {
+        if (!mounted) return;
+        final method = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('安装本地语音识别'),
+            scrollable: true,
+            content: const Text(
+              'SenseVoice 支持中文、粤语、英语、日语和韩语。首次需要约 163 MB 的资源包，请预留至少 450 MB 空间。可从 GitHub 下载，也可以选择已下载的 2024-07-17 版 int8 原始 .tar.bz2 文件。安装后其他助手也可启用。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'file'),
+                child: const Text('导入资源包'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'download'),
+                child: const Text('下载并安装'),
+              ),
+            ],
+          ),
+        );
+        if (method == null || !mounted) return;
+        String? source;
+        if (method == 'file') {
+          final picked = await FilePicker.pickFiles(withData: false);
+          source = picked?.files.single.path;
+          if (source == null || !mounted) return;
+        }
+        final cancel = CancelToken();
+        setState(() {
+          _install = cancel;
+          _progress = 0;
+        });
+        await CommunityRecognition.install(cancel, (p) {
+          if (mounted) setState(() => _progress = p);
+        }, source: source);
+        if (!mounted || cancel.isCancelled) return;
+      }
+      await store.setLocal(enabled);
+      if (mounted) setState(() => _local = enabled);
+    } catch (_) {
+      if (mounted && _install?.isCancelled != true) {
+        AsOneToast.show(context, '安装失败，请检查空间和网络，或导入正确的资源包');
+      }
+    } finally {
+      if (mounted) setState(() => _install = null);
+    }
+  }
+
   bool loading = true;
   bool failed = false;
   @override
@@ -88,6 +160,8 @@ class _ServicesState extends State<CommunityServicePage> {
   Future<void> _load() async {
     try {
       basic = await store.basicTools;
+      _local = await store.localEnabled;
+      servers = await store.mcpProfiles();
       for (final kind in ServiceKind.values) {
         profiles[kind] = await store.read(kind);
       }
@@ -98,12 +172,15 @@ class _ServicesState extends State<CommunityServicePage> {
     if (mounted) setState(() => loading = false);
   }
 
-  Future<void> _edit(ServiceKind kind) async {
+  Future<void> _edit(ServiceKind kind, [ServiceProfile? server]) async {
     final done = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            _ServiceEditor(store: store, kind: kind, initial: profiles[kind]),
+        builder: (_) => _ServiceEditor(
+          store: store,
+          kind: kind,
+          initial: kind == ServiceKind.mcp ? server : profiles[kind],
+        ),
       ),
     );
     if (done == true && mounted) await _load();
@@ -154,6 +231,30 @@ class _ServicesState extends State<CommunityServicePage> {
                       Icons.mic_none,
                       '按住说话，可转为文字草稿',
                     ),
+                    SwitchListTile(
+                      title: const Text('本地语音识别'),
+                      value: _local,
+                      onChanged: _install != null ? null : _toggleLocal,
+                      subtitle: Text(
+                        _local
+                            ? '使用 SenseVoice，录音留在本机，仅发送文字。关闭后使用自配转写接口。'
+                            : '使用设备识别，启用后优先于联网转写。',
+                      ),
+                    ),
+                    if (_install != null) ...[
+                      LinearProgressIndicator(value: _progress),
+                      ListTile(
+                        title: Text(
+                          _progress == null
+                              ? '校验并安装识别资源'
+                              : '正在下载 ${(_progress! * 100).floor()}%',
+                        ),
+                        trailing: TextButton(
+                          onPressed: () => _install?.cancel(),
+                          child: const Text('取消'),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -174,7 +275,9 @@ class _ServicesState extends State<CommunityServicePage> {
                     SwitchListTile(
                       title: const Text('基础工具'),
                       value: basic,
-                      subtitle: const Text('读取本地时间，搜索当前单聊。搜索前需要你确认。'),
+                      subtitle: const Text(
+                        '时间、当前单聊、共同群聊、联网搜索和语音回复。搜索和语音需逐次确认。',
+                      ),
                       onChanged: (value) async {
                         try {
                           await store.enableBasic(value);
@@ -186,10 +289,57 @@ class _ServicesState extends State<CommunityServicePage> {
                         }
                       },
                     ),
-                    _tile(
-                      ServiceKind.mcp,
-                      Icons.extension_outlined,
-                      '连接服务器并选择允许调用的工具',
+                    for (final server in servers)
+                      ListTile(
+                        leading: const Icon(Icons.extension_outlined),
+                        title: Text(
+                          server.model.isEmpty ? server.address : server.model,
+                        ),
+                        subtitle: Text(
+                          server.enabled
+                              ? '已授权 ${server.tools.length} 项工具'
+                              : '已关闭 · 点击配置',
+                        ),
+                        trailing: server.tools.isEmpty
+                            ? null
+                            : Switch(
+                                value: server.enabled,
+                                onChanged: (enabled) async {
+                                  try {
+                                    final updated = ServiceProfile.fromJson(
+                                      ServiceKind.mcp,
+                                      {...server.toJson(), 'enabled': enabled},
+                                    );
+                                    await store.save(updated);
+                                    if (mounted) await _load();
+                                  } catch (_) {
+                                    if (context.mounted) {
+                                      AsOneToast.show(context, '修改失败，请重试');
+                                    }
+                                  }
+                                },
+                              ),
+                        onTap: () => _edit(ServiceKind.mcp, server),
+                      ),
+                    ListTile(
+                      leading: const Icon(Icons.add),
+                      title: Text(servers.isEmpty ? '自配 MCP' : '添加 MCP 服务'),
+                      onTap: () => _edit(ServiceKind.mcp),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.data_object),
+                      title: const Text('粘贴 JSON'),
+                      onTap: () async {
+                        final count = await Navigator.push<int>(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => _McpImport(store: store),
+                          ),
+                        );
+                        if (count == null || !context.mounted) return;
+                        AsOneToast.show(context, '已导入 $count 个 MCP，当前均为关闭状态');
+                        await _load();
+                      },
                     ),
                   ],
                 ),
@@ -197,12 +347,82 @@ class _ServicesState extends State<CommunityServicePage> {
               const Padding(
                 padding: EdgeInsets.all(12),
                 child: Text(
-                  '设置只对当前助手的单聊生效。语音和生图支持 OpenAI 兼容接口，第三方服务可能收费。密钥保存在本机安全存储中。',
+                  '服务按助手分别设置。群聊可选用成员的语音转写服务。第三方服务可能收费。密钥保存在本机安全存储中。',
                   style: AsOneTheme.captionStyle,
                 ),
               ),
             ],
           ),
+  );
+}
+
+class _McpImport extends StatefulWidget {
+  const _McpImport({required this.store});
+  final CommunityServices store;
+  @override
+  State<_McpImport> createState() => _McpImportState();
+}
+
+class _McpImportState extends State<_McpImport> {
+  final _controller = TextEditingController();
+  List<ServiceProfile> items = [];
+  bool busy = false;
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _process() async {
+    final source = _controller.text;
+    setState(() => busy = true);
+    try {
+      if (items.isEmpty) {
+        final parsed = CommunityServices.previewMcp(source);
+        setState(() => items = parsed);
+      } else {
+        final count = await widget.store.importMcp(source);
+        if (mounted) Navigator.pop(context, count);
+      }
+    } catch (_) {
+      if (mounted) {
+        AsOneToast.show(context, '请检查 mcpServers 格式、请求头和 HTTP 服务地址');
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: const AsOneAppBar(title: '粘贴 JSON'),
+    body: ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        TextField(
+          key: const Key('mcp-json-input'),
+          controller: _controller,
+          minLines: 8,
+          maxLines: 18,
+          enabled: !busy,
+          autocorrect: false,
+          enableSuggestions: false,
+          onChanged: (_) => setState(() => items = []),
+          decoration: const InputDecoration(
+            labelText: 'MCP JSON 配置',
+            hintText: '{"mcpServers":{"示例":{"url":"https://example.org/mcp"}}}',
+          ),
+        ),
+        const SizedBox(height: 12),
+        const Text('仅导入 Streamable HTTP 服务。重名、重复地址不会覆盖。导入后需要连接并选择工具。'),
+        for (final item in items)
+          ListTile(title: Text(item.model), subtitle: Text(item.address)),
+        FilledButton(
+          onPressed: busy ? null : _process,
+          child: Text(items.isEmpty ? '解析配置' : '确认导入'),
+        ),
+      ],
+    ),
   );
 }
 
@@ -218,6 +438,11 @@ class _ServiceEditor extends StatefulWidget {
 class _EditorState extends State<_ServiceEditor> {
   late final address = TextEditingController(text: widget.initial?.address);
   late final token = TextEditingController(text: widget.initial?.key);
+  late final headers = TextEditingController(
+    text: widget.initial?.extraHeaders.isNotEmpty == true
+        ? jsonEncode(widget.initial!.extraHeaders)
+        : '',
+  );
   late final model = TextEditingController(
     text: widget.initial?.model ?? widget.kind.initialModel,
   );
@@ -231,10 +456,66 @@ class _EditorState extends State<_ServiceEditor> {
   bool obscure = true;
   String? error;
   final cancel = CancelToken();
+  final _preview = CommunityVoice();
+  bool _recording = false;
+  Future<void> _testVoice() async {
+    if (busy) return;
+    final media = CommunityMedia();
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final service = profile;
+      service.endpoint;
+      if (widget.kind == ServiceKind.speech) {
+        final audio = await media.speech(service, '你好，这是语音合成测试。', cancel);
+        if (mounted) {
+          await _preview.play(audio);
+        }
+      } else if (!_recording) {
+        _recording = await _preview.start();
+        if (!_recording) {
+          throw const MediaFailure('无法录音，请检查麦克风权限');
+        }
+      } else {
+        _recording = false;
+        final result = await _preview.finish(
+          (file) => media.transcribe(service, file, cancel),
+        );
+        if (mounted && result != null) {
+          await showDialog<void>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('转写结果'),
+              content: SingleChildScrollView(child: Text(result)),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('完成'),
+                ),
+              ],
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      error = e is MediaFailure
+          ? e.message
+          : e is ModelEndpointException
+          ? e.message
+          : '测试未完成，请检查配置';
+    } finally {
+      media.close();
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   @override
   void dispose() {
     cancel.cancel();
-    for (final value in [address, token, model, voice]) {
+    _preview.dispose();
+    for (final value in [address, token, model, voice, headers]) {
       value.dispose();
     }
     super.dispose();
@@ -244,6 +525,7 @@ class _EditorState extends State<_ServiceEditor> {
     kind: widget.kind,
     address: address.text.trim(),
     key: token.text.trim(),
+    extraHeaders: isMcp ? ServiceProfile.parseHeaders(headers.text) : const {},
     model: model.text.trim(),
     voice: voice.text.trim(),
     tools: catalog.where((item) => selected.contains(item.name)).toList(),
@@ -251,11 +533,87 @@ class _EditorState extends State<_ServiceEditor> {
 
   void _changed({bool host = false}) {
     setState(() {
-      if (host) token.clear();
+      if (host) {
+        token.clear();
+        headers.clear();
+      }
       selected.clear();
       catalog = const [];
       error = null;
     });
+  }
+
+  Future<void> _scan() async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final source = ServiceProfile(
+        kind: widget.kind,
+        address: address.text.trim(),
+        key: token.text.trim(),
+        model: 'scan',
+        voice: 'scan',
+      );
+      final media = CommunityMedia();
+      late final List<String> rows;
+      try {
+        rows = await media.models(source, cancel);
+      } finally {
+        media.close();
+      }
+      if (!mounted) return;
+      if (rows.isEmpty) throw const MediaFailure('模型列表为空，请手动输入');
+      var query = '';
+      final result = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, update) {
+            final items = rows
+                .where((m) => m.toLowerCase().contains(query))
+                .toList();
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+              ),
+              child: Column(
+                children: [
+                  const ListTile(
+                    title: Text('选择模型'),
+                    subtitle: Text('服务返回的全部模型，请选择支持该功能的模型。'),
+                  ),
+                  TextField(
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: '搜索模型',
+                    ),
+                    onChanged: (v) =>
+                        update(() => query = v.trim().toLowerCase()),
+                  ),
+                  Expanded(
+                    child: ListView.builder(
+                      itemCount: items.length,
+                      itemBuilder: (_, i) => ListTile(
+                        title: Text(items[i]),
+                        onTap: () => Navigator.pop(ctx, items[i]),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      );
+      if (mounted && result != null) model.text = result;
+    } catch (e) {
+      error = e is ModelEndpointException ? e.message : '无法读取模型，可手动填写模型名称';
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   Future<void> _run({bool discover = false, bool remove = false}) async {
@@ -291,9 +649,20 @@ class _EditorState extends State<_ServiceEditor> {
             ),
           );
           if (yes != true || !mounted) return;
-          await widget.store.remove(widget.kind);
+          if (isMcp) {
+            await widget.store.removeMcp(widget.initial!.address);
+          } else {
+            await widget.store.remove(widget.kind);
+          }
         } else {
-          await widget.store.save(profile);
+          if (isMcp &&
+              widget.initial == null &&
+              (await widget.store.mcpProfiles()).any(
+                (p) => p.address == profile.address,
+              )) {
+            throw const ModelEndpointException('该服务已添加，请从列表中编辑');
+          }
+          await widget.store.save(profile, replacing: widget.initial?.address);
         }
         if (mounted) Navigator.pop(context, true);
       }
@@ -312,7 +681,7 @@ class _EditorState extends State<_ServiceEditor> {
       title: widget.kind.label,
       actions: [
         TextButton(
-          onPressed: busy ? null : () => _run(),
+          onPressed: busy || _recording ? null : () => _run(),
           child: const Text('保存'),
         ),
       ],
@@ -325,7 +694,7 @@ class _EditorState extends State<_ServiceEditor> {
             children: [
               TextField(
                 controller: address,
-                enabled: !busy,
+                enabled: !busy && !_recording,
                 autocorrect: false,
                 keyboardType: TextInputType.url,
                 onChanged: (_) => _changed(host: true),
@@ -338,7 +707,7 @@ class _EditorState extends State<_ServiceEditor> {
               ),
               TextField(
                 controller: token,
-                enabled: !busy,
+                enabled: !busy && !_recording,
                 obscureText: obscure,
                 enableSuggestions: false,
                 autocorrect: false,
@@ -356,16 +725,35 @@ class _EditorState extends State<_ServiceEditor> {
                   ),
                 ),
               ),
+              if (isMcp)
+                TextField(
+                  controller: headers,
+                  enabled: !busy && !_recording,
+                  obscureText: obscure,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  onChanged: (_) => _changed(),
+                  decoration: const InputDecoration(
+                    labelText: '自定义请求头（JSON，可选）',
+                    hintText: '{"X-API-Key":"…"}',
+                  ),
+                ),
               if (!isMcp)
                 TextField(
                   controller: model,
-                  enabled: !busy,
-                  decoration: const InputDecoration(labelText: '模型名称'),
+                  enabled: !busy && !_recording,
+                  decoration: InputDecoration(
+                    labelText: '模型名称',
+                    suffixIcon: TextButton(
+                      onPressed: busy || _recording ? null : _scan,
+                      child: const Text('扫描模型'),
+                    ),
+                  ),
                 ),
               if (widget.kind == ServiceKind.speech)
                 TextField(
                   controller: voice,
-                  enabled: !busy,
+                  enabled: !busy && !_recording,
                   decoration: const InputDecoration(labelText: '音色 ID'),
                 ),
             ],
@@ -376,7 +764,7 @@ class _EditorState extends State<_ServiceEditor> {
           ServiceKind.speech => '朗读会把选中的回复文字发送到此服务，返回 MP3 音频。',
           ServiceKind.transcript =>
             '录音只在松开或选择转文字时交给此服务。松开发送识别文字，滑到「转文字」可编辑。取消时丢弃录音。',
-          ServiceKind.image => '生成时只发送你确认的画面描述和尺寸，生成结果作为对话附件保存在本机。',
+          ServiceKind.image => '确认后会发送画面描述、尺寸及所选参考图。生成结果作为对话附件保存在本机。',
           ServiceKind.mcp =>
             '支持 Streamable HTTP。已勾选的工具定义会提供给聊天模型。每次执行前都会展示服务地址和参数，结果将返回给模型。仅连接可信服务。',
         }, style: AsOneTheme.secondaryStyle),
@@ -389,6 +777,28 @@ class _EditorState extends State<_ServiceEditor> {
             ),
           ),
         if (busy) const LinearProgressIndicator(),
+        if (widget.kind == ServiceKind.speech ||
+            widget.kind == ServiceKind.transcript)
+          OutlinedButton(
+            onPressed: busy ? null : _testVoice,
+            child: Text(
+              widget.kind == ServiceKind.speech
+                  ? '试听语音'
+                  : _recording
+                  ? '结束录音并发送到此接口转写'
+                  : '测试联网转写',
+            ),
+          ),
+        if (_recording)
+          TextButton(
+            onPressed: busy
+                ? null
+                : () async {
+                    await _preview.cancel();
+                    if (mounted) setState(() => _recording = false);
+                  },
+            child: const Text('取消录音'),
+          ),
         if (isMcp) ...[
           OutlinedButton(
             onPressed: busy ? null : () => _run(discover: true),
@@ -416,7 +826,7 @@ class _EditorState extends State<_ServiceEditor> {
         ],
         if (widget.initial != null)
           TextButton(
-            onPressed: busy ? null : () => _run(remove: true),
+            onPressed: busy || _recording ? null : () => _run(remove: true),
             child: const Text(
               '移除配置',
               style: TextStyle(color: AsOneTheme.danger),

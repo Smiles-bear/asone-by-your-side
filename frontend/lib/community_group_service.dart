@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'local_core/group_chat/group_message_repository.dart';
 import 'local_core/group_chat/group_models.dart';
@@ -55,6 +56,22 @@ class CommunityGroupService {
   final ProtocolClient _client;
   final CommunityGroupRoundEngine? _roundEngine;
 
+  Future<GroupRoom> createAssistantRoom({
+    required String title,
+    required List<String> participantAssistantIds,
+  }) async {
+    final ids = participantAssistantIds.toList(growable: false);
+    if (ids.length < 2 || ids.toSet().length != ids.length) {
+      throw ArgumentError('请至少选择两名不同的助手');
+    }
+    for (final id in ids) {
+      final assistant = await _assistants.getAssistant(id);
+      if (assistant == null) throw StateError('所选助手已不存在');
+      await _serviceForAssistant(assistant);
+    }
+    return _rooms.createRoom(title: title, participantAssistantIds: ids);
+  }
+
   Future<GroupRoom> createRoom({
     required String title,
     required List<String> serviceIds,
@@ -92,6 +109,34 @@ class CommunityGroupService {
 
   Future<List<GroupParticipant>> participantsForRoom(String roomId) =>
       _rooms.getParticipants(roomId);
+
+  Future<String> searchVisible(String assistantId, String query) async {
+    final match = query.trim().toLowerCase();
+    if (match.isEmpty) return '[]';
+    final result = <Map<String, String>>[];
+    for (final room in await _rooms.listRooms()) {
+      if (room.status != 'active' ||
+          !await _rooms.isParticipant(room.roomId, assistantId)) {
+        continue;
+      }
+      final rows = await _messages.listMessages(room.roomId, limit: 200);
+      for (final m in rows.reversed) {
+        if (m.isDeleted ||
+            !m.visible ||
+            !m.contextVisible ||
+            !m.content.toLowerCase().contains(match)) {
+          continue;
+        }
+        result.add({
+          'room': room.title,
+          'role': m.speakerType,
+          'content': String.fromCharCodes(m.content.runes.take(800)),
+        });
+        if (result.length == 5) return jsonEncode(result);
+      }
+    }
+    return jsonEncode(result);
+  }
 
   Future<List<GroupRoom>> listRooms() => _rooms.listRooms();
 

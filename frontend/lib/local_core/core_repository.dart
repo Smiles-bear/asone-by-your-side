@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'assistant_defaults.dart';
 import '../services/assistant_profile_events.dart';
+import '../services/avatar_storage_service.dart';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -164,6 +165,7 @@ class CoreRepository
 
   @override
   Future<void> deleteAssistant(String id) async {
+    var avatar='';
     final storagePathsToDelete = <String>{};
     final stagingPathsToDelete = <String>{};
     final worldPathsToDelete = <String>{};
@@ -171,12 +173,13 @@ class CoreRepository
     await database.transaction((transaction) async {
       final assistantRows = await transaction.query(
         'assistants',
-        columns: ['id'],
+        columns: ['id','avatar'],
         where: 'id = ?',
         whereArgs: [id],
         limit: 1,
       );
       if (assistantRows.isEmpty) return;
+      avatar=assistantRows.single['avatar'] as String? ?? '';
 
       await _ensureNoActiveMemoryJobForAssistant(transaction, id);
       await _ensureNoActiveImportJobForAssistant(transaction, id);
@@ -211,6 +214,7 @@ class CoreRepository
     });
 
     await AssistantPreferencesService.clear(id);
+    await AvatarStorageService.removeAssistantAvatar(avatar);
     await _deleteStoredAttachmentFiles(storagePathsToDelete);
     await _deleteImportStagingFiles(stagingPathsToDelete);
     await _deleteWorldSourceFiles(worldPathsToDelete);

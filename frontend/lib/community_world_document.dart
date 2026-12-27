@@ -27,7 +27,7 @@ Future<WorldImportResult> readCommunityWorldDocument(PlatformFile picked) {
         bytes: await handle.read(length),
       );
       if (parsed.text.length > CommunityWorldService.maximumSourceLength) {
-        throw const WorldImportFailure('单次最多整理 80000 字，请分成几个文件后再导入');
+        throw const WorldImportFailure('单次最多整理 32 万字，请分成几个文件后再导入');
       }
       return parsed;
     } finally {

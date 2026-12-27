@@ -324,11 +324,6 @@ class LocalChatService {
       }
     }
 
-    final isContinuousMode =
-        frozenContext != null &&
-        (frozenContext['reply_mode'] as String? ?? kReplyModeComplete) ==
-            kReplyModeContinuous;
-
     try {
       if (origin == LocalChatTurnOrigin.user && !userAlreadyPersisted) {
         persistedUserMessageId = (await _coreRepository.saveMessage(
@@ -474,7 +469,7 @@ class LocalChatService {
           aliasToToolId.containsKey(_gameStrategy!.offerToolName);
       if (canOfferGame) holdVisibleReply = true;
       final activeStreamState = LocalChatStreamState(
-        continuous: isContinuousMode,
+        continuous: context['reply_mode'] == kReplyModeContinuous,
         holdVisibleReply: holdVisibleReply,
         onDelta: onDelta,
         onSegmentBoundary: onSegmentBoundary,

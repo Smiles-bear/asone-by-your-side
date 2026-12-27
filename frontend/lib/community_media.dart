@@ -9,6 +9,7 @@ import 'package:dio/dio.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'community_services.dart';
+import 'community_recognition.dart';
 
 class MediaFailure implements Exception {
   const MediaFailure(this.message);
@@ -80,6 +81,15 @@ class CommunityMedia {
     if (length < 3200 || length > 5 * 1024 * 1024) {
       throw const MediaFailure('请录制 0.1 到 120 秒的语音');
     }
+    if (profile == ServiceProfile.local) {
+      try {
+        final text = await CommunityRecognition.recognize(file, cancel);
+        if (text.isNotEmpty) return text;
+      } catch (_) {
+        throw const MediaFailure('本地识别失败，请检查资源或重试。录音未上传。');
+      }
+      throw const MediaFailure('未识别到文字，请重试');
+    }
     final body = FormData.fromMap({
       'model': profile.model,
       'file': await MultipartFile.fromFile(
@@ -133,29 +143,80 @@ class CommunityMedia {
     return bytes;
   }
 
+  Future<List<String>> models(
+    ServiceProfile profile,
+    CancelToken cancel,
+  ) async {
+    if (profile.kind == ServiceKind.mcp) throw const MediaFailure('请使用模型服务');
+    final url = profile.endpoint;
+    final target = url.replace(
+      path:
+          '${url.path.substring(0, url.path.length - profile.kind.path.length)}models',
+    );
+    final bytes = await _request(
+      target,
+      cancel,
+      headers: profile.headers,
+      limit: 2048 * 1024,
+    );
+    final body = jsonDecode(utf8.decode(bytes));
+    final rows = body is Map ? body['data'] : null;
+    if (rows is! List) throw const MediaFailure('模型列表为空，可手动输入名称');
+    return rows
+        .whereType<Map>()
+        .map((r) => r['id'])
+        .whereType<String>()
+        .where((v) => v.trim().isNotEmpty && v.length <= 256)
+        .toSet()
+        .toList()
+      ..sort();
+  }
+
   Future<Uint8List> generate(
     ServiceProfile profile,
     String prompt,
     String size,
     CancelToken cancel, {
     required Future<bool> Function(String host) approveDownload,
+    File? reference,
   }) async {
     if (profile.kind != ServiceKind.image ||
         prompt.trim().isEmpty ||
         prompt.length > 4000) {
       throw const MediaFailure('请填写 1 到 4000 字的画面描述');
     }
+    final url = profile.endpoint;
+    final data = <String, dynamic>{
+      'model': profile.model,
+      'prompt': prompt,
+      'n': 1,
+      if (size.isNotEmpty) 'size': size,
+    };
+    if (reference != null) {
+      if (await reference.length() > 12 * 1024 * 1024) {
+        throw const MediaFailure('参考图不能超过 12 MB');
+      }
+      final bytes = await reference.readAsBytes();
+      final ext = await _imageExtension(bytes);
+      data['image'] = MultipartFile.fromBytes(
+        bytes,
+        filename: 'reference.$ext',
+        contentType: DioMediaType('image', ext == 'jpg' ? 'jpeg' : ext),
+      );
+    }
     final result = await _request(
-      profile.endpoint,
+      reference == null
+          ? url
+          : url.replace(
+              path: url.path.replaceFirst(
+                RegExp(r'/images/generations$'),
+                '/images/edits',
+              ),
+            ),
       cancel,
       headers: profile.headers,
       limit: 24 * 1024 * 1024,
-      data: {
-        'model': profile.model,
-        'prompt': prompt,
-        'n': 1,
-        if (size.isNotEmpty) 'size': size,
-      },
+      data: reference == null ? data : FormData.fromMap(data),
     );
     final decoded = jsonDecode(utf8.decode(result));
     final list = decoded is Map ? decoded['data'] : null;

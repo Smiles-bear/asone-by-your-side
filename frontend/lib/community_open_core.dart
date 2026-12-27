@@ -1,3 +1,4 @@
+import 'services/capability_snapshot_receipt.dart';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'package:asone_demo_core/asone_demo_core.dart';
 import 'services/capability_detection_session.dart';
@@ -57,8 +58,8 @@ class CommunityOpenCore implements OpenCore {
 }
 
 /// 真实能力检测门面：会话与探针走真实网络调用，
-/// 配置与快照持久化走内存模型服务仓储（进程退出后重置）。
-class CommunityCapabilityDetection implements CapabilityDetectionApi {
+/// 使用当前注入的仓储保存配置与能力快照。
+class CommunityCapabilityDetection implements CapabilitySnapshotReceipt {
   CommunityCapabilityDetection({
     required ModelServiceRepositoryApi modelServices,
   }) : _modelServices = modelServices;
@@ -153,9 +154,27 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
     required List<ModelCapabilityProbeResult> results,
     required String resolvedProtocol,
   }) async {
+    return await saveWithReceipt(
+          serviceId: serviceId,
+          expectedConfigurationFingerprint: expectedConfigurationFingerprint,
+          configData: configData,
+          results: results,
+          resolvedProtocol: resolvedProtocol,
+        ) !=
+        null;
+  }
+
+  @override
+  Future<String?> saveWithReceipt({
+    String? serviceId,
+    String? expectedConfigurationFingerprint,
+    Map<String, dynamic>? configData,
+    required List<ModelCapabilityProbeResult> results,
+    required String resolvedProtocol,
+  }) async {
     String? createdServiceId;
     try {
-      if (!ProtocolType.allProtocols.contains(resolvedProtocol)) return false;
+      if (!ProtocolType.allProtocols.contains(resolvedProtocol)) return null;
       // 新建模式：首次保存配置。
       if (serviceId == null && configData != null) {
         final effectiveProviderId = _effectiveProviderId(
@@ -171,13 +190,13 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
         createdServiceId = created.id;
       }
 
-      if (serviceId == null) return false;
+      if (serviceId == null) return null;
 
       var service = await _findService(serviceId);
       if (expectedConfigurationFingerprint != null &&
           _modelServices.modelConfigurationFingerprint(service) !=
               expectedConfigurationFingerprint) {
-        return false;
+        throw StateError('模型设置已变更');
       }
       if (service.protocolType == ProtocolType.auto) {
         service = await _modelServices.persistDetectedModelProtocol(
@@ -186,7 +205,7 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
           expectedConfigurationFingerprint: expectedConfigurationFingerprint,
         );
       } else if (service.protocolType != resolvedProtocol) {
-        return false;
+        throw StateError('模型协议已变更');
       }
 
       final fingerprint = _modelServices.modelConfigurationFingerprint(service);
@@ -206,7 +225,7 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
             )
             .toList(),
       );
-      return true;
+      return serviceId;
     } catch (_) {
       final createdId = createdServiceId;
       if (createdId != null) {
@@ -216,7 +235,7 @@ class CommunityCapabilityDetection implements CapabilityDetectionApi {
           // 保存失败后的清理失败不覆盖原始失败结果。
         }
       }
-      return false;
+      return null;
     }
   }
 

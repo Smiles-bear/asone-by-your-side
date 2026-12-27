@@ -99,7 +99,7 @@ class CommunityVoice {
     });
   }
 
-  Future<void> play(Uint8List bytes) async {
+  Future<void> play(Uint8List bytes, {bool recording = false}) async {
     if (_disposed) return;
     final next = ++_generation;
     await stop();
@@ -108,7 +108,9 @@ class CommunityVoice {
       'community-speech-',
     );
     try {
-      final file = await File('${dir.path}/speech.mp3').writeAsBytes(bytes);
+      final file = await File(
+        '${dir.path}/speech.${recording ? 'wav' : 'mp3'}',
+      ).writeAsBytes(bytes);
       if (_disposed || next != _generation) return;
       final player = _player = AudioPlayer();
       try {

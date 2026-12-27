@@ -19,6 +19,12 @@ class WorldEntryStore {
       await db.transaction((tx) async {
         await createWorldEntrySchema(tx);
         await tx.execute(
+          '''CREATE TABLE IF NOT EXISTS community_world_progress (
+          assistant_id TEXT PRIMARY KEY REFERENCES assistants(id) ON DELETE CASCADE,
+          source TEXT NOT NULL, outputs TEXT NOT NULL
+        )''',
+        );
+        await tx.execute(
           '''CREATE TABLE IF NOT EXISTS community_world_materials (
           material_id TEXT PRIMARY KEY,
           assistant_id TEXT NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
@@ -38,6 +44,43 @@ class WorldEntryStore {
     }
   }
 
+  Future<({String source, List<String> outputs})?> pending(
+    String assistantId,
+  ) async {
+    final rows = await (await _open()).query(
+      'community_world_progress',
+      where: 'assistant_id=?',
+      whereArgs: [assistantId],
+    );
+    if (rows.isEmpty) return null;
+    return (
+      source: rows.single['source'] as String,
+      outputs: List<String>.from(
+        jsonDecode(rows.single['outputs'] as String) as List,
+      ),
+    );
+  }
+
+  Future<void> checkpoint(
+    String id,
+    String source,
+    List<String> results,
+  ) async {
+    await (await _open()).insert('community_world_progress', {
+      'assistant_id': id,
+      'source': source,
+      'outputs': jsonEncode(results),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> discard(String id) async {
+    await (await _open()).delete(
+      'community_world_progress',
+      where: 'assistant_id=?',
+      whereArgs: [id],
+    );
+  }
+
   Future<void> saveReviewed(
     String assistantId,
     String source,
@@ -48,6 +91,11 @@ class WorldEntryStore {
     }
     await (await _open()).transaction((tx) async {
       await ensureWorld(tx, assistantId);
+      await tx.delete(
+        'community_world_progress',
+        where: 'assistant_id=? AND source=?',
+        whereArgs: [assistantId, source],
+      );
       await tx.insert('community_world_materials', {
         'material_id': _id(),
         'assistant_id': assistantId,

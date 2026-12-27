@@ -35,7 +35,10 @@ extension _ChatMedia on _CommunityChatPageState {
     final assistant = _assistant;
     if (assistant == null || _sending || _activity != null) return null;
     try {
-      final current = await CommunityServices(assistant.id).read(kind);
+      final store = CommunityServices(assistant.id);
+      final current = kind == ServiceKind.transcript
+          ? await store.recognition()
+          : await store.read(kind);
       if (!mounted || _sending || _activity != null) return null;
       if (current != null) return current;
       if (await _confirm(
@@ -71,6 +74,18 @@ extension _ChatMedia on _CommunityChatPageState {
         _showActivity(null);
       }
     }
+  }
+
+  Future<void> _replay(String id) async {
+    final core = OpenCoreBinding.instance;
+    if (core is! PublicCore) return;
+    await _runMedia('正在播放语音', (cancel) async {
+      final data = await core.repository.readAttachmentBytes(id);
+      if (data == null) throw const MediaFailure('录音文件不可用');
+      if (mounted && !cancel.isCancelled) {
+        await _voice.play(data, recording: true);
+      }
+    });
   }
 
   Future<void> _speak(String text) async {
@@ -111,15 +126,33 @@ extension _ChatMedia on _CommunityChatPageState {
     _recordingProfile = null;
     if (profile == null || !mounted) return;
     String? text;
+    String? voiceId;
     await _runMedia('正在转写', (cancel) async {
-      final result = await _voice.finish(
-        (file) => _media.transcribe(profile, file, cancel),
-      );
+      final result = await _voice.finish((file) async {
+        final value = await _media.transcribe(profile, file, cancel);
+        final core = OpenCoreBinding.instance;
+        if (send &&
+            mounted &&
+            !cancel.isCancelled &&
+            core is PublicCore &&
+            _conversation != null) {
+          voiceId =
+              await persistUserAttachments(core, _conversation!.id, value, [
+                PendingChatAttachment(
+                  kind: 'voice',
+                  name: '语音.wav',
+                  path: file.path,
+                  mimeType: 'audio/wav',
+                ),
+              ]);
+        }
+        return value;
+      });
       if (!cancel.isCancelled) text = result;
     });
     if (!mounted || text == null) return;
     if (send) {
-      await _send(transcript: text);
+      await _send(transcript: text, sourceId: voiceId);
     } else {
       final updated = _composer.text + text!;
       _composer.value = TextEditingValue(
@@ -129,7 +162,10 @@ extension _ChatMedia on _CommunityChatPageState {
     }
   }
 
-  Future<void> _generateImage() async {
+  Future<void> _generateImage({
+    MessageContract? original,
+    bool edit = false,
+  }) async {
     final core = OpenCoreBinding.instance;
     final conversation = _conversation;
     if (conversation == null || core is! PublicCore || _service == null) {
@@ -138,11 +174,30 @@ extension _ChatMedia on _CommunityChatPageState {
     }
     final profile = await _profile(ServiceKind.image);
     if (profile == null || !mounted) return;
-    final request = await showModalBottomSheet<(String, String)>(
+    File? reference;
+    if (edit && original != null) {
+      reference = await readGeneratedImage(
+        core.database,
+        original.id,
+        original.attachments.first.id,
+      );
+      if (!mounted) return;
+      if (reference == null || !await reference.exists()) {
+        if (mounted) _toast('原图不可用');
+        return;
+      }
+      if (!mounted) return;
+    }
+    final request = await showModalBottomSheet<(String, String, File?)>(
       context: context,
       useSafeArea: true,
       isScrollControlled: true,
-      builder: (_) => _ImageRequest(profile: profile, initial: _composer.text),
+      builder: (_) => _ImageRequest(
+        profile: profile,
+        initial:
+            original?.content.replaceFirst('[对话生图] ', '') ?? _composer.text,
+        reference: reference,
+      ),
     );
     if (request == null || !mounted) return;
     await _runMedia('正在生成图片', (cancel) async {
@@ -151,6 +206,7 @@ extension _ChatMedia on _CommunityChatPageState {
         request.$1,
         request.$2,
         cancel,
+        reference: request.$3,
         approveDownload: (host) =>
             _confirm('下载生成的图片？', '从 $host 下载图片，保存在本机。', '下载'),
       );
@@ -171,7 +227,12 @@ extension _ChatMedia on _CommunityChatPageState {
 }
 
 class _ImageRequest extends StatefulWidget {
-  const _ImageRequest({required this.profile, required this.initial});
+  const _ImageRequest({
+    required this.profile,
+    required this.initial,
+    this.reference,
+  });
+  final File? reference;
   final ServiceProfile profile;
   final String initial;
   @override
@@ -181,6 +242,22 @@ class _ImageRequest extends StatefulWidget {
 class _ImageRequestState extends State<_ImageRequest> {
   late final prompt = TextEditingController(text: widget.initial);
   String size = '';
+  late File? reference = widget.reference;
+  Future<void> _pick() async {
+    try {
+      final images = await pickChatAttachments(context, ChatShortcut.image);
+      if (images.isEmpty) return;
+      await checkPendingFiles([images.first]);
+      if (mounted) setState(() => reference = File(images.first.path!));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('请重新选择参考图')));
+      }
+    }
+  }
+
   @override
   void dispose() {
     prompt.dispose();
@@ -216,6 +293,30 @@ class _ImageRequestState extends State<_ImageRequest> {
             border: OutlineInputBorder(),
           ),
         ),
+        if (reference == null)
+          OutlinedButton.icon(
+            onPressed: _pick,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            label: const Text('添加参考图'),
+          )
+        else
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Image.file(
+              reference!,
+              width: 58,
+              height: 58,
+              cacheWidth: 160,
+              errorBuilder: (_, error, stack) => const Icon(Icons.broken_image),
+            ),
+            title: const Text('参考图'),
+            subtitle: const Text('将上传到当前生图服务，需要模型支持图片编辑。'),
+            onTap: _pick,
+            trailing: IconButton(
+              onPressed: () => setState(() => reference = null),
+              icon: const Icon(Icons.close),
+            ),
+          ),
         DropdownButtonFormField<String>(
           initialValue: size,
           decoration: const InputDecoration(labelText: '图片尺寸'),
@@ -241,8 +342,12 @@ class _ImageRequestState extends State<_ImageRequest> {
           onPressed:
               prompt.text.trim().isEmpty || prompt.text.trim().length > 4000
               ? null
-              : () => Navigator.pop(context, (prompt.text.trim(), size)),
-          child: const Text('生成图片'),
+              : () => Navigator.pop(context, (
+                  prompt.text.trim(),
+                  size,
+                  reference,
+                )),
+          child: Text(reference == null ? '生成图片' : '修改图片'),
         ),
       ],
     ),

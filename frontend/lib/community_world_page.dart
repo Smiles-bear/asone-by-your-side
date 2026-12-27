@@ -26,15 +26,52 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
   bool _busy = false, _loading = true, _more = false;
   String? _error;
   CancelToken? _cancel;
+  late final _organizer = _core.worldOrganizer;
+  ({String source, List<String> outputs})? _pending;
+  Future<void> _refreshProgress() async {
+    try {
+      final value = await _core.worlds.pending(widget.assistant.id);
+      if (mounted) setState(() => _pending = value);
+    } catch (_) {
+      if (mounted) _toast('无法读取整理进度');
+    }
+  }
+
+  Future<void> _discard() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除未保存的整理任务？'),
+        content: const Text('已确认的世界条目不会受影响。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted && !_organizer.running(widget.assistant.id)) {
+      await _core.worlds.discard(widget.assistant.id);
+      await _refreshProgress();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _organizer.revision.addListener(_refreshProgress);
+    _refreshProgress();
     _load();
   }
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    _organizer.revision.removeListener(_refreshProgress);
     super.dispose();
   }
 
@@ -122,10 +159,12 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
   }
 
   Future<void> _organize([String initialText = '']) async {
-    final source = await showDialog<String>(
-      context: context,
-      builder: (_) => _WorldInput(initialText: initialText),
-    );
+    final source =
+        _pending?.source ??
+        await showDialog<String>(
+          context: context,
+          builder: (_) => _WorldInput(initialText: initialText),
+        );
     if (source == null || !mounted) return;
     setState(() => _busy = true);
     _cancel = CancelToken();
@@ -172,9 +211,12 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
       );
       if (confirmed != true || !mounted) return;
       await _core.worldOrganizer.confirm(proposal);
+      await _refreshProgress();
       await _load();
     } catch (_) {
-      if (!(_cancel?.isCancelled ?? false)) _toast('整理失败，未保存任何内容');
+      if (mounted && !(_cancel?.isCancelled ?? false)) {
+        _toast('整理中断，请检查服务后继续。已完成的分段保留在本机。');
+      }
     } finally {
       _cancel = null;
       if (mounted) setState(() => _busy = false);
@@ -319,7 +361,11 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
               const SizedBox(width: 12),
               PopupMenuButton<String>(
                 tooltip: '导入资料',
-                enabled: !_busy && !_loading,
+                enabled:
+                    !_busy &&
+                    !_loading &&
+                    _pending == null &&
+                    !_organizer.running(widget.assistant.id),
                 onSelected: (value) =>
                     value == 'file' ? _pickDocument() : _organize(),
                 itemBuilder: (_) => const [
@@ -334,7 +380,41 @@ class _CommunityWorldPageState extends State<CommunityWorldPage> {
             ],
           ),
         ),
-        if (_busy) const LinearProgressIndicator(),
+        if (_pending case final task?)
+          ListTile(
+            title: Text(
+              '世界整理 · 已完成 ${task.outputs.length}/${CommunityWorldService.chunks(task.source).length} 段',
+            ),
+            subtitle: const Text('进度已保存在本机。完成后请确认结果。'),
+            trailing: _organizer.running(widget.assistant.id)
+                ? TextButton(
+                    onPressed: () => _organizer.pause(widget.assistant.id),
+                    child: const Text('暂停'),
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextButton(
+                        onPressed: _busy ? null : () => _organize(),
+                        child: Text(
+                          task.outputs.length ==
+                                  CommunityWorldService.chunks(
+                                    task.source,
+                                  ).length
+                              ? '查看结果'
+                              : '继续',
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _busy ? null : _discard,
+                        icon: const Icon(Icons.delete_outline),
+                        tooltip: '删除任务',
+                      ),
+                    ],
+                  ),
+          ),
+        if (_busy || _organizer.running(widget.assistant.id))
+          const LinearProgressIndicator(),
         Expanded(
           child: _loading
               ? const Center(child: CircularProgressIndicator())
@@ -419,7 +499,8 @@ class _WorldInputState extends State<_WorldInput> {
         maxLength: CommunityWorldService.maximumSourceLength,
         decoration: const InputDecoration(
           labelText: '原始资料',
-          helperText: '发送给当前助手的模型服务，确认结果后保存。',
+          helperText: '分段发送给助手模型。进度保存在本机，确认后写入条目。',
+          helperMaxLines: 2,
         ),
       ),
     ),

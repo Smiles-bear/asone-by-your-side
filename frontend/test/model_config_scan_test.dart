@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:asone_contracts/asone_contracts.dart';
 import 'package:asone_demo_core/asone_demo_core.dart';
 import 'package:azruiyoi_community/pages/capability_detection_page.dart';
+import 'package:azruiyoi_community/services/capability_snapshot_receipt.dart';
 import 'package:azruiyoi_community/pages/model_service_form_page.dart';
 import 'package:azruiyoi_community/pages/model_service_new_page.dart';
 import 'package:azruiyoi_community/services/provider_registry.dart';
@@ -34,7 +35,85 @@ class _DelayedDiscovery extends Fake implements ModelDiscoveryApi {
   }
 }
 
+class _SavedSession extends Fake implements CapabilityDetectionSessionApi {
+  @override
+  set onProgress(void Function(int, int, String)? handler) {}
+  @override
+  String? get configurationFingerprint => null;
+  @override
+  String get resolvedProtocol => 'openai_chat';
+  @override
+  Future<List<ModelCapabilityProbeResult>?> run() async => const [
+    ModelCapabilityProbeResult(
+      capability: 'text_chat',
+      verdict: ModelCapabilityVerdict.supported,
+      elapsedMs: 7,
+      detail: '支持',
+    ),
+  ];
+}
+
+class _ReceiptDetection extends Fake implements CapabilitySnapshotReceipt {
+  final ids = <String?>[];
+  int created = 0;
+  @override
+  Future<CapabilityDetectionSessionApi> createCapabilityDetectionSession({
+    String? serviceId,
+    Map<String, dynamic>? configData,
+    Map<String, String>? discoveryCapabilities,
+  }) async {
+    ids.add(serviceId);
+    return _SavedSession();
+  }
+
+  @override
+  Future<String?> saveWithReceipt({
+    String? serviceId,
+    String? expectedConfigurationFingerprint,
+    Map<String, dynamic>? configData,
+    required List<ModelCapabilityProbeResult> results,
+    required String resolvedProtocol,
+  }) async {
+    if (serviceId == null) created++;
+    return 'service-test';
+  }
+
+  @override
+  Future<Map<String, dynamic>> quickTestCapability(
+    String serviceId,
+    String capability,
+  ) async {
+    ids.add(serviceId);
+    return {
+      'capability': capability,
+      'verdict': 'unsupported',
+      'elapsed_ms': 6,
+      'detail': '测试',
+    };
+  }
+}
+
 void main() {
+  testWidgets('新建后单项重测和整页重测沿用同一配置', (tester) async {
+    final api = _ReceiptDetection();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CapabilityDetectionPage(
+          capabilityDetection: api,
+          configData: const {'name': 'test'},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(api.created, 1);
+    await tester.tap(find.byTooltip('重测文本对话'));
+    await tester.pumpAndSettle();
+    expect(find.text('不支持'), findsOneWidget);
+    await tester.tap(find.text('重新检测'));
+    await tester.pumpAndSettle();
+    expect(api.created, 1);
+    expect(api.ids, [null, 'service-test', 'service-test']);
+  });
   testWidgets('等待初始化时取消，迟到的检测会话不得再发起探测', (tester) async {
     final detection = _PendingDetection();
     final session = await DemoCore.withDemoSeed().capabilityDetection

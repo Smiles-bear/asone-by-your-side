@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:asone_contracts/asone_contracts.dart';
 import 'package:azruiyoi_community/local_core/core_database.dart';
+import 'package:azruiyoi_community/local_core/message_version_service.dart';
+import 'package:azruiyoi_community/community_attachments.dart';
 import 'package:azruiyoi_community/services/model_endpoint.dart';
 import 'package:azruiyoi_community/services/provider_adapters/adapter_registry.dart';
 import 'package:azruiyoi_community/services/provider_adapters/protocol_client.dart';
@@ -105,6 +107,375 @@ List<int> _stream(Map<String, dynamic> delta, String finish) => utf8.encode(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('点名发送附件仅调用目标助手且不带私聊，搜索只限当前成员的可见群消息', () async {
+    final adapter = _Adapter([
+      _stream({'content': '已阅读'}, 'stop'),
+      _stream({'content': '第二次'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    final second = await f.core.repository.createAssistant(
+      name: '成员甲',
+      modelServiceId: f.assistant.modelServiceId,
+      mainModel: 'fixture-chat',
+    );
+    final room = await f.core.groupChat.createAssistantRoom(
+      title: '公开群',
+      participantAssistantIds: [second.id, f.assistant.id],
+    );
+    await f.core.messages.saveMessage(f.id, 'user', '私聊中的秘密');
+    final file = await File(
+      '${f.root.path}/group.txt',
+    ).writeAsString('群文件内容XYZ');
+    final messages = await f.core.groupRoundEngine.sendWithFiles(
+      roomId: room.roomId,
+      target: f.assistant.id,
+      content: '群内附件测试',
+      attach: (repo, id) async {
+        await repo.attachLocalFile(
+          messageId: id,
+          sourcePath: file.path,
+          originalName: 'group.txt',
+          mimeType: 'text/plain',
+        );
+        await repo.attachLink(messageId: id, url: 'https://example.org/group');
+      },
+    );
+    expect(messages.last.speakerAssistantId, f.assistant.id);
+    expect(adapter.bodies.single, contains('群文件内容XYZ'));
+    expect(adapter.bodies.single, contains('https://example.org/group'));
+    expect(adapter.bodies.single, isNot(contains('私聊中的秘密')));
+    expect(await f.core.groupChat.searchVisible('outsider', '附件'), '[]');
+    expect(
+      await f.core.groupChat.searchVisible(second.id, '附件'),
+      contains('群内附件测试'),
+    );
+    await f.core.groupRoundEngine.remove(messages.first.messageId);
+    expect(await f.core.groupChat.searchVisible(second.id, '附件'), '[]');
+  });
+
+  test('助手对话设置写入实际请求，连续回复保留分段', () async {
+    final adapter = _Adapter([
+      _stream({'content': '好的。今天见！'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    await f.core.repository.updateAssistant(f.assistant.id, {
+      'context_window': 12000,
+      'max_output_tokens': 777,
+      'reply_mode': 'continuous',
+    });
+    final turn = await f.core.chatContext.compileTurnContext(
+      conversationId: f.id,
+      query: '早',
+    );
+    expect(turn.context['context_window'], 12000);
+    expect(turn.context['max_output_tokens'], 777);
+    await f.core.chat.send(
+      conversationId: f.id,
+      content: '早',
+      userAlreadyPersisted: false,
+      onDelta: (_) {},
+      onDone: ({String? error}) => expect(error, isNull),
+    );
+    expect(adapter.bodies.single, contains('连续消息'));
+    expect(adapter.bodies.single, contains('777'));
+    final last = (await f.core.messages.getMessages(f.id)).last;
+    expect(await f.core.messages.getMessageSegments(last.id), isNotEmpty);
+  });
+
+  test('多个 MCP 可授权同名工具，删除一个保留另一个，拒绝危险请求头', () async {
+    final f = await _setup();
+    final store = CommunityServices(f.assistant.id);
+    final tool = MCPToolSpec.fromJson({
+      'name': 'lookup',
+      'description': '查询',
+      'inputSchema': {'type': 'object', 'properties': {}},
+    });
+    await store.save(_profile(ServiceKind.mcp, tools: [tool]));
+    final second = ServiceProfile(
+      kind: ServiceKind.mcp,
+      address: 'https://second.example/mcp',
+      extraHeaders: const {'X-API-Key': 'custom-token'},
+      tools: [tool],
+    );
+    await store.save(second);
+    expect(await store.mcpProfiles(), hasLength(2));
+    expect(
+      (await store.mcpProfiles()).last.headers['X-API-Key'],
+      'custom-token',
+    );
+    await store.removeMcp(second.address);
+    expect(
+      (await store.mcpProfiles()).single.address,
+      _profile(ServiceKind.mcp).address,
+    );
+    expect(
+      () => ServiceProfile.parseHeaders('{"Host":"bad.example"}'),
+      throwsA(isA<ModelEndpointException>()),
+    );
+    expect(
+      () => ServiceProfile.parseHeaders('{"x":"a\\nb"}'),
+      throwsA(isA<ModelEndpointException>()),
+    );
+  });
+
+  test('按确认发送搜索词，联网结果回到对话，不携带聊天密钥', () async {
+    final adapter = _Adapter([
+      _stream({
+        'tool_calls': [
+          {
+            'index': 0,
+            'id': 'search-1',
+            'type': 'function',
+            'function': {'name': 'search_web', 'arguments': '{"query":"如一"}'},
+          },
+        ],
+      }, 'tool_calls'),
+      _stream({'content': '搜索完成'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    final store = CommunityServices(f.assistant.id);
+    await store.enableBasic(true);
+    final cancel = CancelToken();
+    bool approved = false;
+    final tools = CommunityTools(
+      services: store,
+      repository: f.core.repository,
+      conversationId: f.id,
+      cancel: cancel,
+      approve: (name, destination, args) async {
+        approved = destination.contains('bing.com');
+        return approved;
+      },
+      clientFactory: () => MockClient((req) async {
+        expect(approved, isTrue);
+        expect(req.url.queryParameters['q'], '如一');
+        expect(req.headers.containsKey('authorization'), isFalse);
+        return http.Response.bytes(
+          utf8.encode(
+            '<rss><channel><item><title>查询标题</title><link>https://example.org/search</link></item></channel></rss>',
+          ),
+          200,
+        );
+      }),
+    );
+    await f.core
+        .chatWithTools(tools)
+        .send(
+          conversationId: f.id,
+          content: '请联网',
+          userAlreadyPersisted: false,
+          cancelToken: cancel,
+          onDelta: (_) {},
+          onDone: ({String? error}) => expect(error, isNull),
+        );
+    expect(approved, isTrue);
+    expect(adapter.bodies.last, contains('查询标题'));
+  });
+
+  test('扫描生图模型并以 multipart 提交选中参考图', () async {
+    final f = await _setup();
+    const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    final adapter = _Adapter([
+      utf8.encode('{"data":[{"id":"image-test"}]}'),
+      utf8.encode('{"data":[{"b64_json":"$png"}]}'),
+    ]);
+    final media = CommunityMedia(dio: Dio()..httpClientAdapter = adapter);
+    addTearDown(media.close);
+    final config = _profile(ServiceKind.image);
+    expect(await media.models(config, CancelToken()), ['image-test']);
+    final file = await File(
+      '${f.root.path}/private-name.png',
+    ).writeAsBytes(base64Decode(png));
+    await media.generate(
+      config,
+      '蓝色',
+      '',
+      CancelToken(),
+      approveDownload: (_) async => false,
+      reference: file,
+    );
+    expect(adapter.requests.first.uri.path, '/v1/models');
+    expect(adapter.requests.last.uri.path, '/v1/images/edits');
+    expect(adapter.bodies.last, contains('name="image"'));
+    expect(adapter.bodies.last, isNot(contains('private-name')));
+  });
+
+  test('群成员可以直接发言、编辑回复、重新生成、切换旧版本', () async {
+    final adapter = _Adapter([
+      _stream({'content': '初版回答'}, 'stop'),
+      _stream({'content': '新版本'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    final other = await f.core.repository.createAssistant(
+      name: '成员乙',
+      modelServiceId: f.assistant.modelServiceId,
+      mainModel: 'fixture-chat',
+    );
+    final room = await f.core.groupChat.createAssistantRoom(
+      title: '测试群',
+      participantAssistantIds: [f.assistant.id, other.id],
+    );
+    final engine = f.core.groupRoundEngine;
+    final first = (await engine.mention(room.roomId, other.id)).last;
+    expect(first.speakerAssistantId, other.id);
+    expect(first.content, '初版回答');
+    await engine.editAssistantMessage(
+      messageId: first.messageId,
+      content: '编辑后',
+    );
+    expect(
+      (await f.core.groupMessages.getMessage(first.messageId))!.content,
+      '编辑后',
+    );
+    await engine.regenerateAssistantMessage(first.messageId);
+    final versions = await engine.listAnswerVersions(first.messageId);
+    expect(versions.length, 2);
+    await engine.switchVersion(first.messageId, versions.first.answerVersionId);
+    expect(
+      (await f.core.groupMessages.getMessage(first.messageId))!.content,
+      '编辑后',
+    );
+  });
+
+  test('MCP JSON 导入保持关闭且不覆盖，拒绝本地命令和非加密远程地址', () async {
+    final f = await _setup();
+    final store = CommunityServices(f.assistant.id);
+    const json =
+        '{"mcpServers":{"示例":{"url":"https://example.org/mcp","headers":{"X-Key":"test-token"}}}}';
+    expect(await store.importMcp(json), 1);
+    expect(await store.importMcp(json), 0);
+    final p = (await store.mcpProfiles()).single;
+    expect(p.enabled, isFalse);
+    expect(p.tools, isEmpty);
+    expect(p.headers['X-Key'], 'test-token');
+    await expectLater(
+      store.importMcp('{"mcpServers":{"bad":{"command":"unsupported"}}}'),
+      throwsFormatException,
+    );
+    await expectLater(
+      store.importMcp(json.replaceFirst('https://', 'http://')),
+      throwsA(isA<ModelEndpointException>()),
+    );
+    expect((await store.mcpProfiles()).length, 1);
+  });
+
+  test('两名助手共用一个服务时，按选中顺序建群并能调整发言顺序', () async {
+    final f = await _setup();
+    final second = await f.core.repository.createAssistant(
+      name: '另一名',
+      modelServiceId: f.assistant.modelServiceId,
+      mainModel: 'fixture-chat',
+    );
+    final ids = [second.id, f.assistant.id];
+    final room = await f.core.groupChat.createAssistantRoom(
+      title: '群聊',
+      participantAssistantIds: ids,
+    );
+    final rooms = f.core.groupRooms;
+    expect(
+      (await rooms.getParticipants(room.roomId)).map((p) => p.assistantId),
+      ids,
+    );
+    await rooms.updateSettings(
+      roomId: room.roomId,
+      title: '新群名',
+      roomInstruction: '依次发言',
+      sequentialEnabled: false,
+      manualMentionEnabled: true,
+      participantOrder: ids.reversed.toList(),
+    );
+    expect(
+      (await rooms.getParticipants(room.roomId)).map((p) => p.assistantId),
+      ids.reversed,
+    );
+    expect((await rooms.getRoom(room.roomId))!.sequentialEnabled, isFalse);
+    await expectLater(
+      f.core.groupChat.createAssistantRoom(
+        title: '群聊',
+        participantAssistantIds: [second.id, second.id],
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('发送的文档和链接进入模型请求且不暴露本地路径', () async {
+    final adapter = _Adapter([
+      _stream({'content': '看到了'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    final file = await File(
+      '${f.root.path}/input.txt',
+    ).writeAsString('测试文档123');
+    final id = await persistUserAttachments(f.core, f.id, '查看附件', [
+      PendingChatAttachment(
+        kind: 'file',
+        name: 'input.txt',
+        mimeType: 'text/plain',
+        path: file.path,
+      ),
+      const PendingChatAttachment(
+        kind: 'link',
+        name: 'example.org',
+        url: 'https://example.org/path',
+      ),
+    ]);
+    await f.core.chat.send(
+      conversationId: f.id,
+      content: '查看附件',
+      userAlreadyPersisted: true,
+      cutoffMessageId: id,
+      onDelta: (_) {},
+      onDone: ({String? error}) => expect(error, isNull),
+    );
+    expect(adapter.bodies.single, contains('测试文档123'));
+    expect(adapter.bodies.single, contains('https://example.org/path'));
+    expect(adapter.bodies.single, isNot(contains(f.root.path)));
+    expect(
+      (await f.core.messages.getMessages(
+        f.id,
+      )).where((m) => m.role == MessageRole.user),
+      hasLength(1),
+    );
+  });
+
+  test('重新生成使用原用户消息，切换旧版本可恢复后续对话', () async {
+    final adapter = _Adapter([
+      _stream({'content': '新回答'}, 'stop'),
+    ]);
+    final f = await _setup(Dio()..httpClientAdapter = adapter);
+    final repo = f.core.messages;
+    final source = await repo.saveMessage(f.id, 'user', '你好');
+    final answer = await repo.saveMessage(f.id, 'assistant', '旧回答');
+    await repo.saveMessage(f.id, 'user', '后来的消息');
+    final versions = MessageVersionService(coreDatabase: f.core.database);
+    final version = await versions.startStreamingAnswer(messageId: answer.id);
+    await f.core.chat.send(
+      conversationId: f.id,
+      content: source.content,
+      userAlreadyPersisted: true,
+      cutoffMessageId: source.id,
+      assistantMessageId: answer.id,
+      answerVersionId: version.answerVersionId,
+      onDelta: (_) {},
+      onDone: ({String? error}) => expect(error, isNull),
+    );
+    expect(adapter.bodies.single, isNot(contains('后来的消息')));
+    expect((await repo.getMessages(f.id)).map((m) => m.content), ['你好', '新回答']);
+    final old = (await versions.getAnswerVersions(
+      answer.id,
+    )).singleWhere((v) => v.content == '旧回答');
+    await versions.switchToAnswerVersion(
+      messageId: answer.id,
+      answerVersionId: old.answerVersionId,
+    );
+    expect((await repo.getMessages(f.id)).map((m) => m.content), [
+      '你好',
+      '旧回答',
+      '后来的消息',
+    ]);
+  });
 
   test('助手从任一入口删除后，统一清理独立服务配置与授权', () async {
     SharedPreferences.setMockInitialValues({});
@@ -422,16 +793,32 @@ void main() {
     expect((await f.core.messages.getMessages(f.id)).last.content, '查到了');
   });
 
-  for (final allow in [false, true]) {
-    test('自配 MCP 仅执行已勾选且当次批准的操作 allow=$allow', () async {
+  for (final (allow, multi) in [
+    (false, false),
+    (true, false),
+    (false, true),
+    (true, true),
+  ]) {
+    test('自配 MCP 按地址和本次确认分发同名工具 allow=$allow multi=$multi', () async {
       final methods = <String>[];
       http.Client client() => MockClient((request) async {
-        expect(request.headers['Authorization'], 'Bearer $_key');
+        if (request.url.host == 'second.example') {
+          expect(request.headers['X-API-Key'], 'secret-second');
+          expect(request.headers['Authorization'], isNull);
+        } else {
+          expect(request.headers['Authorization'], 'Bearer $_key');
+        }
         expect(request.followRedirects, isFalse);
         if (request.method == 'DELETE') return http.Response('', 204);
         final body = jsonDecode(request.body) as Map;
         final method = body['method'] as String;
         methods.add(method);
+        if (method == 'tools/call') {
+          expect(
+            request.url.host,
+            multi ? 'second.example' : 'service.example',
+          );
+        }
         if (method == 'notifications/initialized') {
           return http.Response('', 202);
         }
@@ -483,7 +870,10 @@ void main() {
               'index': 0,
               'id': 'call-2',
               'type': 'function',
-              'function': {'name': 'mcp_0', 'arguments': '{}'},
+              'function': {
+                'name': multi ? 'mcp_1' : 'mcp_0',
+                'arguments': '{}',
+              },
             },
           ],
         }, 'tool_calls'),
@@ -492,6 +882,16 @@ void main() {
       final f = await _setup(Dio()..httpClientAdapter = adapter);
       final store = CommunityServices(f.assistant.id);
       await store.save(_profile(ServiceKind.mcp, tools: [list.first]));
+      if (multi) {
+        await store.save(
+          ServiceProfile(
+            kind: ServiceKind.mcp,
+            address: 'https://second.example/mcp',
+            extraHeaders: const {'X-API-Key': 'secret-second'},
+            tools: [list.first],
+          ),
+        );
+      }
       final prompts = <String>[];
       final runtime = CommunityTools(
         services: store,
@@ -501,6 +901,10 @@ void main() {
         clientFactory: client,
         approve: (name, destination, args) async {
           prompts.add(name);
+          expect(
+            Uri.parse(destination).host,
+            multi ? 'second.example' : 'service.example',
+          );
           return allow;
         },
       );
@@ -528,6 +932,7 @@ void main() {
         allow ? 1 : 0,
       );
       expect(adapter.bodies.join(), isNot(contains(_key)));
+      expect(adapter.bodies.join(), isNot(contains('secret-second')));
       expect(adapter.bodies.first, isNot(contains('not_selected')));
       expect(adapter.bodies.last, contains(allow ? '工具结果' : 'CANCELLED'));
     });
